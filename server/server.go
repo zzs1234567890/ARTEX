@@ -753,6 +753,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/assets", s.listAssets)
 	mux.HandleFunc("GET /api/assets/counts", s.assetCounts)
 	mux.HandleFunc("POST /api/assets", s.insertAssets)
+	mux.HandleFunc("POST /api/assets/{id}/honeyprobe", s.honeyProbeAsset)
 	mux.HandleFunc("DELETE /api/assets", s.deleteAssets)
 
 	// company system

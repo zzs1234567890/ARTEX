@@ -548,3 +548,46 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"results": results, "errors": errs})
 }
+
+// =====================================================================
+// POST /api/assets/{id}/honeyprobe
+// =====================================================================
+
+// honeyProbeAsset manually triggers an enrichment probe (anti-honeypot P1 §19):
+// a site asset gets an HTTP probe (which runs the honeypot detector on the
+// result), a domain asset gets a DNS resolution. Best-effort — the probe runs
+// in the enrich worker pool, the response arrives via the normal upsert path.
+func (s *Server) honeyProbeAsset(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, 400, "invalid asset id")
+		return
+	}
+	eng := s.m.Enrich()
+	if eng == nil {
+		writeErr(w, 503, "enrich engine unavailable")
+		return
+	}
+	assets, err := s.assetStore().GetByIDs([]int64{id})
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if len(assets) == 0 {
+		writeErr(w, 404, "asset not found")
+		return
+	}
+	a := assets[0]
+	if a.URL != "" {
+		eng.ProbeSite(a.ID, a.URL)
+		writeJSON(w, 200, map[string]any{"queued": "http", "url": a.URL})
+		return
+	}
+	domains, _, _ := a.InterceptCandidates()
+	if len(domains) > 0 {
+		eng.ResolveDomain(a.ID, domains[0])
+		writeJSON(w, 200, map[string]any{"queued": "dns", "host": domains[0]})
+		return
+	}
+	writeErr(w, 400, "asset has no URL or domain to probe")
+}

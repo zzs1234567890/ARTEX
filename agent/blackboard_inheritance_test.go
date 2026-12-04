@@ -435,3 +435,73 @@ func TestGetWorkerTraceStepIDsDegradeGracefully(t *testing.T) {
 		t.Fatalf("omitted_step_ids present for an in-cap request: %#v", okRes["omitted_step_ids"])
 	}
 }
+
+// TestGraphOverviewIncludesHoneypotAssets covers the stage-4 planner injection:
+// a statically-scored asset (extra.honeypot_score via MergeExtra, the enrich
+// pipeline's write path) shows up as honeypot_assets in graphOverviewData —
+// highest score first — and the key is absent when nothing is flagged.
+func TestGraphOverviewIncludesHoneypotAssets(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+
+	assets := d.Assets()
+	sc := 200
+	baitURL := fmt.Sprintf("http://hp-overview-%d.invalid/", time.Now().UnixNano())
+	id, err := assets.UpsertHTTPService(db.UpsertHTTPServiceReq{
+		URL:        baitURL,
+		StatusCode: &sc,
+		PageTitle:  "Welcome to Glastopf",
+		TaskID:     1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = assets.DeleteByIDs([]int64{id}) })
+
+	// No score yet → our unscored bait must not appear (zero-mark ≠ proof of
+	// safety, but the overview only lists actual detections; the DB may hold
+	// other, pre-existing flagged assets, so assert on OUR asset only).
+	tools := NewToolSet(d.Exploration(0), "planner")
+	tools.SetAssetStore(assets, d.Companies())
+	for _, a := range overviewHoneypot(t, tools) {
+		if a.ID == id {
+			t.Fatalf("unscored bait must not be listed: %+v", a)
+		}
+	}
+
+	// Score it (single-signal magnitude 7.0 = block level in the real pipeline).
+	if err := assets.MergeExtra(id, map[string]any{
+		"honeypot_score":    7.0,
+		"honeypot_evidence": []map[string]any{{"sig": "glastopf", "weight": 2}},
+		"honeypot_at":       "2026-12-05T01:02:10+08:00",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	found := false
+	for _, a := range overviewHoneypot(t, tools) {
+		if a.ID == id {
+			if strings.Contains(string(a.Evidence), "glastopf") {
+				found = true
+			} else {
+				t.Fatalf("asset %d listed but evidence missing glastopf: %s", id, a.Evidence)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("scored asset %d not listed in honeypot_assets", id)
+	}
+}
+
+func overviewHoneypot(t *testing.T, tools *ToolSet) []db.HoneypotAsset {
+	t.Helper()
+	raw, ok := tools.graphOverviewData()["honeypot_assets"]
+	if !ok {
+		return nil
+	}
+	hp, ok := raw.([]db.HoneypotAsset)
+	if !ok {
+		t.Fatalf("honeypot_assets wrong type: %T", raw)
+	}
+	return hp
+}

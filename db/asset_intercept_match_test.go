@@ -105,7 +105,7 @@ func TestEvaluateAssetGate(t *testing.T) {
 func TestAssetInterceptCandidates(t *testing.T) {
 	// 只带 URL 的服务资产：host 应被拆出并归入域名候选，从而被 fuzzy_domain 命中。
 	a := &Asset{Type: "service", URL: "https://portal.beijing.gov.cn:8443/app"}
-	domains, _, urls := a.interceptCandidates()
+	domains, _, urls := a.InterceptCandidates()
 	if len(urls) != 1 || urls[0] != a.URL {
 		t.Fatalf("urls = %v", urls)
 	}
@@ -125,7 +125,7 @@ func TestAssetInterceptCandidates(t *testing.T) {
 
 	// URL host 是 IP 时应归入 IP 候选，可被 CIDR 命中。
 	b := &Asset{Type: "service", URL: "http://10.1.2.3/x"}
-	_, ips, _ := b.interceptCandidates()
+	_, ips, _ := b.InterceptCandidates()
 	if r, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("cidr", "10.0.0.0/8", true)}, nil, ips, nil); !ok {
 		t.Fatalf("URL 中的 IP 应被 CIDR 命中, ips=%v rule=%+v", ips, r)
 	}

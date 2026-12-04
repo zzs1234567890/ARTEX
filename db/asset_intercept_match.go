@@ -114,9 +114,9 @@ func MatchAssetInterceptRules(rules []AssetInterceptRule, domains, ips, urls []s
 	return AssetInterceptRule{}, "", false
 }
 
-// interceptCandidates 提取一个已落库资产用于拦截匹配的 域名/IP/URL 候选串。
+// InterceptCandidates 提取一个已落库资产用于拦截匹配的 域名/IP/URL 候选串。
 // URL 的 host 会被拆出并归类，使「只带 URL」的服务类资产也能被 域名/IP 规则命中。
-func (a *Asset) interceptCandidates() (domains, ips, urls []string) {
+func (a *Asset) InterceptCandidates() (domains, ips, urls []string) {
 	add := func(dst *[]string, s string) {
 		if s = strings.TrimSpace(s); s != "" {
 			*dst = append(*dst, s)
@@ -282,7 +282,7 @@ func (s *AssetStore) CheckAssetsIntercept(taskID int64, ids []int64) ([]AssetInt
 			continue
 		}
 		// 规则闸门：无任何规则时 EvaluateAssetGate 放行，不影响蜜罐判定。
-		domains, ips, urls := a.interceptCandidates()
+		domains, ips, urls := a.InterceptCandidates()
 		if d := EvaluateAssetGate(blockRules, allowRules, domains, ips, urls); !d.Allowed {
 			hits = append(hits, AssetInterceptHit{Asset: a, Reason: d.Reason})
 		}
