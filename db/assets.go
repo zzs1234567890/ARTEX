@@ -1400,6 +1400,46 @@ func (s *AssetStore) MergeExtra(id int64, patch map[string]any) error {
 	return err
 }
 
+// HoneypotAsset is one honeypot-suspected asset for the planner's overview list
+// (anti-honeypot P1 stage 4). Evidence is the raw JSONB array, passed through.
+type HoneypotAsset struct {
+	ID       int64           `json:"id"`
+	URL      string          `json:"url,omitempty"`
+	Domain   string          `json:"domain,omitempty"`
+	IP       string          `json:"ip,omitempty"`
+	Score    float64         `json:"score"`
+	Evidence json.RawMessage `json:"evidence,omitempty"`
+}
+
+// ListHoneypotAssets returns honeypot-suspected assets (extra.honeypot_score ≥
+// minScore), highest score first, at most limit rows. Global (multi-task shared
+// asset graph), like the rest of the asset layer.
+func (s *AssetStore) ListHoneypotAssets(minScore float64, limit int) ([]HoneypotAsset, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.Query(`
+SELECT id, COALESCE(url,''), COALESCE(domain,''), COALESCE(ip,''),
+       (extra->>'honeypot_score')::float8, COALESCE(extra->'honeypot_evidence','[]'::jsonb)
+FROM assets
+WHERE extra->>'honeypot_score' IS NOT NULL AND (extra->>'honeypot_score')::float8 >= $1
+ORDER BY (extra->>'honeypot_score')::float8 DESC, last_seen DESC
+LIMIT $2`, minScore, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []HoneypotAsset
+	for rows.Next() {
+		var h HoneypotAsset
+		if err := rows.Scan(&h.ID, &h.URL, &h.Domain, &h.IP, &h.Score, &h.Evidence); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
 // DeleteByCompanyID hard-deletes all assets belonging to a company. Returns rows deleted.
 func (s *AssetStore) DeleteByCompanyID(companyID int64) (int64, error) {
 	res, err := s.db.Exec(`DELETE FROM assets WHERE company_id = $1`, companyID)

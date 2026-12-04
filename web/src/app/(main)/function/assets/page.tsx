@@ -32,6 +32,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
+import { HoneypotBadge } from "@/components/honeypot-badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -625,9 +626,12 @@ export default function AssetsPage() {
                     <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
                   </TableCell>
                   <TableCell className="text-xs">
-                    <Badge variant={isHttp ? "default" : "secondary"} className="font-mono text-[10px]">
-                      {svc || "—"}
-                    </Badge>
+                    <div className="flex items-center gap-1">
+                      <Badge variant={isHttp ? "default" : "secondary"} className="font-mono text-[10px]">
+                        {svc || "—"}
+                      </Badge>
+                      <HoneypotBadge extra={a.extra} />
+                    </div>
                   </TableCell>
                   <TableCell className="max-w-[14rem] truncate font-mono text-xs" title={a.domain || a.url}>
                     {domainCell}

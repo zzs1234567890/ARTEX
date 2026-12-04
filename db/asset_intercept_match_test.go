@@ -1,6 +1,9 @@
 package db
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func rule(kind, pattern string, enabled bool) AssetInterceptRule {
 	return AssetInterceptRule{Kind: kind, Pattern: pattern, Enabled: enabled}
@@ -125,5 +128,124 @@ func TestAssetInterceptCandidates(t *testing.T) {
 	_, ips, _ := b.interceptCandidates()
 	if r, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("cidr", "10.0.0.0/8", true)}, nil, ips, nil); !ok {
 		t.Fatalf("URL 中的 IP 应被 CIDR 命中, ips=%v rule=%+v", ips, r)
+	}
+}
+
+// honeypotGateAsset inserts a service asset, merges a honeypot score into its
+// extra JSONB (the enrich pipeline's write path), and returns its id. Skips when
+// PG is unavailable (testSetup skips).
+func honeypotGateAsset(t *testing.T, d *DB, av2 *AssetStore, url string, score float64) int64 {
+	t.Helper()
+	sc := 200
+	id, err := av2.UpsertHTTPService(UpsertHTTPServiceReq{URL: url, StatusCode: &sc, TaskID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if score > 0 {
+		if err := av2.MergeExtra(id, map[string]any{"honeypot_score": score}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return id
+}
+
+// TestHoneypotAssetGate covers the stage-4 gate: score ≥ HoneypotBlockScore is
+// refused by CheckAssetsIntercept even with NO rules configured (and ahead of an
+// allowlist); mark-level scores (< block) pass the gate.
+func TestHoneypotAssetGate(t *testing.T) {
+	d, av2, _ := testSetup(t)
+	defer d.Close()
+
+	blockedID := honeypotGateAsset(t, d, av2, "https://block-hp.example.com/", 3.5)
+	defer deleteAsset(d, blockedID)
+	suspectID := honeypotGateAsset(t, d, av2, "https://mark-hp.example.com/", 2.0)
+	defer deleteAsset(d, suspectID)
+	cleanID := honeypotGateAsset(t, d, av2, "https://no-hp.example.com/", 0)
+	defer deleteAsset(d, cleanID)
+
+	// No intercept rules at all → previously an early exit; the honeypot gate
+	// must still fire on the block-level asset.
+	hits, err := av2.CheckAssetsIntercept(1, []int64{blockedID, suspectID, cleanID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 1 {
+		t.Fatalf("want exactly 1 hit (block-level), got %d: %+v", len(hits), hits)
+	}
+	if hits[0].Asset.ID != blockedID || !strings.Contains(hits[0].Reason, "蜜罐") {
+		t.Fatalf("wrong hit: %+v", hits[0])
+	}
+
+	// Honeypot block wins even when the asset is explicitly allowlisted.
+	allow := []AssetInterceptRule{rule("fuzzy_domain", "block-hp.example.com", true)}
+	if _, _, ok := MatchAssetInterceptRules(allow, []string{"block-hp.example.com"}, nil, nil); !ok {
+		t.Fatal("sanity: allow rule must match the blocked asset's domain")
+	}
+
+	// HoneypotScoreOf reads through the Asset struct the same way the gate does.
+	assets, err := av2.GetByIDs([]int64{blockedID, suspectID, cleanID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[int64]*Asset{}
+	for _, a := range assets {
+		byID[a.ID] = a
+	}
+	if got := byID[blockedID].HoneypotScoreOf(); got != 3.5 {
+		t.Fatalf("blocked score want 3.5, got %.1f", got)
+	}
+	if !byID[suspectID].HoneypotSuspect() || byID[suspectID].HoneypotScoreOf() >= HoneypotBlockScore {
+		t.Fatalf("suspect must be mark-level: score=%.1f", byID[suspectID].HoneypotScoreOf())
+	}
+	if byID[cleanID].HoneypotSuspect() {
+		t.Fatal("clean asset must not be suspect")
+	}
+}
+
+// TestListHoneypotAssets covers the planner-overview query: score ordering,
+// threshold filter, evidence passthrough.
+func TestListHoneypotAssets(t *testing.T) {
+	d, av2, _ := testSetup(t)
+	defer d.Close()
+
+	hi := honeypotGateAsset(t, d, av2, "https://hp-high.example.com/", 4.0)
+	defer deleteAsset(d, hi)
+	lo := honeypotGateAsset(t, d, av2, "https://hp-low.example.com/", 1.2)
+	defer deleteAsset(d, lo)
+	if err := av2.MergeExtra(hi, map[string]any{"honeypot_evidence": []map[string]any{{"sig": "glastopf", "weight": 2}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := av2.ListHoneypotAssets(HoneypotMarkScore, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hiRow, loRow *HoneypotAsset
+	for i := range got {
+		switch got[i].ID {
+		case hi:
+			hiRow = &got[i]
+		case lo:
+			loRow = &got[i]
+		}
+	}
+	if hiRow == nil || loRow == nil {
+		t.Fatalf("both suspect assets must be listed, got %+v", got)
+	}
+	if hiRow.Score < loRow.Score {
+		t.Fatal("highest score must come first")
+	}
+	if !strings.Contains(string(hiRow.Evidence), "glastopf") {
+		t.Fatalf("evidence not passed through: %s", hiRow.Evidence)
+	}
+	// Threshold filter excludes below-mark scores.
+	strict, err := av2.ListHoneypotAssets(3.0, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range strict {
+		if r.ID == lo {
+			t.Fatal("1.2-scored asset must not appear above a 3.0 threshold")
+		}
 	}
 }

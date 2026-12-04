@@ -30,6 +30,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
+import { HoneypotBadge } from "@/components/honeypot-badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter } from "@/components/ui/card";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -600,7 +601,10 @@ export function AssetsTab({ taskId }: { taskId: string }) {
               return (
                 <TableRow key={asset.id}>
                   <TableCell className="max-w-xs truncate font-mono text-xs" title={address}>
-                    {address || "—"}
+                    <span className="inline-flex items-center gap-1">
+                      {address || "—"}
+                      <HoneypotBadge extra={asset.extra} />
+                    </span>
                   </TableCell>
                   <TableCell>
                     {asset.status_code != null ? (

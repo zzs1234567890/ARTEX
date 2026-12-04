@@ -159,6 +159,41 @@ func (a *Asset) InterceptLabel() string {
 	return fmt.Sprintf("资产#%d[%s] %s", a.ID, a.Type, target)
 }
 
+// Honeypot gate thresholds (anti-honeypot P1 stage 4). honeypot_score is the
+// summed weight of static signature hits written by the enrich/honeydetect
+// pipeline into extra JSONB. Named-product hits weigh ~2, weak/generic ones
+// 0.5-1.5, so:
+//   - ≥ HoneypotBlockScore (multi-signal magnitude) → the asset gate treats the
+//     asset as BLOCKED: intents binding it are refused (add_intent /
+//     CheckAssetsIntercept), enforcing "log only, don't dig deeper".
+//   - ≥ HoneypotMarkScore (any single named signal) → surfaced to the planner
+//     via the honeypot_assets overview list; NOT blocked by itself.
+// Note: insert_assets passes RAW inputs (not yet persisted, no score yet), so
+// the honeypot gate naturally only applies to already-scored assets referenced
+// by id — new assets get scored by the enrich probe after insertion.
+const (
+	HoneypotBlockScore = 3.0
+	HoneypotMarkScore  = 1.0
+)
+
+// HoneypotScoreOf reads extra.honeypot_score (0 when absent/invalid).
+func (a *Asset) HoneypotScoreOf() float64 {
+	if a == nil || a.Extra == nil {
+		return 0
+	}
+	switch v := a.Extra["honeypot_score"].(type) {
+	case float64:
+		return v
+	case int:
+		return float64(v)
+	}
+	return 0
+}
+
+// HoneypotSuspect reports whether the asset carries at least a mark-level
+// honeypot score (surfaced, read-only handling — not gate-blocked).
+func (a *Asset) HoneypotSuspect() bool { return a.HoneypotScoreOf() >= HoneypotMarkScore }
+
 // hasEnabledRule 判断规则集里是否存在任一启用规则。
 func hasEnabledRule(rules []AssetInterceptRule) bool {
 	for _, r := range rules {
@@ -211,8 +246,11 @@ func (s *AssetStore) ListAssetInterceptRules() ([]AssetInterceptRule, error) {
 	return s.db.ListAssetInterceptRules()
 }
 
-// CheckAssetsIntercept 按 id 载入资产，逐个执行「先拦截后允许」闸门判定，返回所有
-// 被拒的资产。拦截规则 = 全局 ∪ 任务级 block；允许规则 = 任务级 allow（仅本任务）。
+// CheckAssetsIntercept 按 id 载入资产，逐个执行闸门判定，返回所有被拒的资产。
+// 判定顺序（反蜜罐 P1 阶段 4 起为三层）：
+//  1. 蜜罐闸门：extra.honeypot_score ≥ HoneypotBlockScore → 拒绝（只登记不深入），
+//     优先于白名单——进了 allowlist 的诱饵同样封锁。
+//  2. 规则闸门：命中全局∪任务 block → 拒绝；任务级 allow 有启用项且都不命中 → 拒绝。
 // 无 id 时快速返回。用全局 GetByIDs（不受任务范围过滤）以保证拦截不被 scope 削弱。
 func (s *AssetStore) CheckAssetsIntercept(taskID int64, ids []int64) ([]AssetInterceptHit, error) {
 	if len(ids) == 0 {
@@ -231,16 +269,19 @@ func (s *AssetStore) CheckAssetsIntercept(taskID int64, ids []int64) ([]AssetInt
 		blockRules = append(blockRules, tb...)
 		allowRules = ta
 	}
-	// 既无拦截规则、也无启用的允许规则 → 无需判定，全部放行。
-	if len(blockRules) == 0 && !hasEnabledRule(allowRules) {
-		return nil, nil
-	}
 	assets, err := s.GetByIDs(ids)
 	if err != nil {
 		return nil, err
 	}
 	var hits []AssetInterceptHit
 	for _, a := range assets {
+		// 蜜罐闸门优先：多信号确认的蜜罐嫌疑资产即使命中 allowlist 也封锁。
+		if hs := a.HoneypotScoreOf(); hs >= HoneypotBlockScore {
+			hits = append(hits, AssetInterceptHit{Asset: a, Reason: fmt.Sprintf(
+				"蜜罐嫌疑：静态签名得分 %.1f ≥ %.1f（多信号），只登记不深入、不派利用意图", hs, HoneypotBlockScore)})
+			continue
+		}
+		// 规则闸门：无任何规则时 EvaluateAssetGate 放行，不影响蜜罐判定。
 		domains, ips, urls := a.interceptCandidates()
 		if d := EvaluateAssetGate(blockRules, allowRules, domains, ips, urls); !d.Allowed {
 			hits = append(hits, AssetInterceptHit{Asset: a, Reason: d.Reason})

@@ -548,6 +548,14 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			}
 		}
 	}
+	// honeypot_assets（反蜜罐 P1 阶段 4）：全局资产库里静态签名命中的蜜罐嫌疑资产
+	// （score ≥ 标记阈值），最高分在前。让规划者每轮一眼看到哪些资产该"只登记不深入"；
+	// 多信号（≥ 封锁阈值）的资产已被 add_intent 资产闸门直接封锁。无命中时不出键。
+	if t.as != nil {
+		if hp, err := t.as.ListHoneypotAssets(db.HoneypotMarkScore, 20); err == nil && len(hp) > 0 {
+			out["honeypot_assets"] = hp
+		}
+	}
 	return out
 }
 
