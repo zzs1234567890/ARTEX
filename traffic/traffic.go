@@ -165,6 +165,11 @@ type Traffic struct {
 	// reason; connections to them are tunneled transparently (fail-open) so the
 	// request still reaches the target — unrecorded — instead of being killed.
 	pass sync.Map // hostname(string) -> struct{}
+	// deny is the platform egress deny list (anti-honeypot P0 stage 3). Denied
+	// hosts are fail-closed: always MITM-intercepted, answered with a local 403,
+	// never forwarded and never marked for passthrough. Configure via
+	// SetEgressDeny / SetEgressViolationHandler (wired from server settings).
+	deny egressDeny
 	// upstream is the global egress proxy every captured request is forwarded
 	// through (nil = dial targets directly). Both the intercepted and the
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
@@ -223,8 +228,15 @@ func Open(dir, addr string) (*Traffic, error) {
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
 	// transparently so the request still reaches the target instead of being killed.
 	p.SetShouldInterceptRule(func(req *http.Request) bool {
-		_, tunnel := t.pass.Load(hostOnly(req.Host))
-		return !tunnel
+		host := hostOnly(req.Host)
+		_, tunnel := t.pass.Load(host)
+		if tunnel {
+			// Fail-closed: a deny-listed host never gets transparent passthrough,
+			// even if an earlier MITM error marked it — stay intercepted so the
+			// sink can answer 403 locally instead of leaking the request.
+			return t.deny.denied(host)
+		}
+		return true
 	})
 	p.AddAddon(&sink{t: t})
 	t.proxy = p
@@ -327,6 +339,23 @@ func (t *Traffic) SetUpstreamProxy(raw string) error {
 	return nil
 }
 
+// SetEgressDeny replaces the platform egress deny list. raw carries the entries
+// (comma/space/newline separated: host, ".suffix" for subdomains, CIDR for IPs);
+// enabled=false disarms enforcement entirely (observe-only default, see
+// egress_deny_enabled in the server settings). Atomic; effective immediately.
+func (t *Traffic) SetEgressDeny(enabled bool, raw string) {
+	t.deny.set(enabled, raw)
+}
+
+// SetEgressViolationHandler installs the callback fired (throttled per host)
+// whenever a request to a deny-listed host is blocked. The server uses it as
+// the circuit breaker: pause every running task on violation.
+func (t *Traffic) SetEgressViolationHandler(fn func(host string)) {
+	t.deny.mu.Lock()
+	t.deny.onViolation = fn
+	t.deny.mu.Unlock()
+}
+
 // ValidateProxyURL parses and checks a proxy URL (http/https/socks5, optional
 // user:pass), returning the parsed URL. Exposed so callers can validate a global
 // proxy before persisting it even when the traffic proxy itself is disabled.
@@ -389,6 +418,27 @@ type sink struct {
 	t *Traffic
 }
 
+// Request fires once the full request is read, BEFORE it is forwarded upstream.
+// Setting f.Response here short-circuits the proxy: the canned 403 is handed
+// straight back to the client and the target is never dialed. That is the
+// stage-3 egress breaker — deny-listed hosts cannot be reached even through
+// the recording proxy, and every block fires a (throttled) violation event.
+func (s *sink) Request(f *mproxy.Flow) {
+	if f.Request == nil || f.Request.URL == nil {
+		return
+	}
+	host := f.Request.URL.Hostname()
+	if !s.t.deny.denied(host) {
+		return
+	}
+	s.t.deny.violation(host)
+	f.Response = &mproxy.Response{
+		StatusCode: http.StatusForbidden,
+		Header:     make(http.Header),
+		Body:       []byte("ARTEX egress policy: this destination is on the platform deny list."),
+	}
+}
+
 func (s *sink) Response(f *mproxy.Flow) {
 	if f.Request == nil || f.Response == nil {
 		return
@@ -411,6 +461,11 @@ func (t *Traffic) maybePassthrough(f *mproxy.Flow, err error) {
 	}
 	host := f.Request.URL.Hostname()
 	if host == "" {
+		return
+	}
+	// Fail-closed: deny-listed hosts must stay intercepted so requests to them
+	// keep getting 403'd — an interception error is never a passthrough excuse.
+	if t.deny.denied(host) {
 		return
 	}
 	if _, loaded := t.pass.LoadOrStore(host, struct{}{}); !loaded {

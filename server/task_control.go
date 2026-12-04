@@ -14,6 +14,24 @@ import (
 
 const maxBatchControlIDs = 100
 
+// pauseAllOnEgressViolation is the stage-3 egress circuit breaker: the traffic
+// proxy blocked a request to a deny-listed host and fired the violation event.
+// Recorded traffic carries no task attribution (Traffic is process-wide), so
+// every non-terminal, non-paused live task is paused with the explicit
+// AbortEgressViolation cause — 违规即全停，人工核查后可恢复。
+func (s *Server) pauseAllOnEgressViolation(host string) {
+	log.Printf("[security] 出口违规：阻断对 deny 名单内 %s 的请求，自动暂停全部运行中任务", host)
+	for _, t := range s.m.LiveTasks() {
+		lifecycle := t.lifecycleSnapshot()
+		if isTerminalStatus(lifecycle.Status) || lifecycle.Paused {
+			continue
+		}
+		if _, err := s.applyTaskControlWithCause(t, "pause", agent.AbortEgressViolation); err != nil {
+			log.Printf("[security] 出口违规暂停任务 #%s 失败: %v", t.ID, err)
+		}
+	}
+}
+
 type taskControlResult struct {
 	ID     string `json:"id"`
 	Paused bool   `json:"paused"`

@@ -245,6 +245,9 @@ type Manager struct {
 	// capture is on it becomes the MITM's upstream; when capture is off it is
 	// injected into agent bash env / WebFetch directly. See ProxyAddr.
 	globalProxy string
+	// onEgressViolation is the server-installed circuit-breaker callback fired
+	// (throttled per host) when the egress deny list blocks a request.
+	onEgressViolation func(host string)
 }
 
 // Settings keys the UI toggles at runtime.
@@ -256,6 +259,12 @@ const (
 	settingBraveKey            = "brave_search_api_key"
 	settingTavilyKey           = "tavily_search_api_key"
 	settingWebSearchProxy      = "web_search_proxy"
+	// Egress deny list (anti-honeypot P0 stage 3). egress_deny_enabled defaults
+	// to false (observe-only until armed); egress_deny_hosts carries the entries
+	// ("host", ".suffix", "CIDR" — see traffic.egressDeny). Violations pause all
+	// running tasks via the OnEgressViolation handler.
+	settingEgressDenyEnabled = "egress_deny_enabled"
+	settingEgressDenyHosts   = "egress_deny_hosts"
 	// settingGlobalProxy is the global egress proxy for all target traffic
 	// (http/https/socks5). Empty = direct. Distinct from web_search_proxy (which
 	// only routes the search backend) and the per-profile LLM proxy.
@@ -399,6 +408,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		}
 		if tr != nil {
 			m.traffic = tr
+			m.applyEgressDenySettings()
 			go func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
 				if err := tr.Start(); err != nil {
@@ -736,6 +746,42 @@ func (m *Manager) HostTools() []actool.CoreTool {
 func (m *Manager) Assets() *pgdb.AssetStore  { return m.assets }
 func (m *Manager) PG() *pgdb.DB              { return m.pg }
 func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
+
+// SetEgressViolationHandler installs the circuit-breaker callback for the egress
+// deny list. Must be called before tasks run (Server.New does it); the traffic
+// proxy fires it throttled per host.
+func (m *Manager) SetEgressViolationHandler(fn func(host string)) {
+	m.onEgressViolation = fn
+	if m.traffic != nil {
+		m.traffic.SetEgressViolationHandler(func(host string) {
+			if fn2 := m.onEgressViolation; fn2 != nil {
+				fn2(host)
+			}
+		})
+	}
+}
+
+// applyEgressDenySettings pushes egress_deny_enabled / egress_deny_hosts from
+// the settings table into the traffic proxy. Called at startup and from
+// PUT /api/settings so the deny list is hot-updatable without a restart.
+func (m *Manager) applyEgressDenySettings() {
+	if m.traffic == nil {
+		return
+	}
+	enabled := m.pg.GetBool(settingEgressDenyEnabled, false)
+	hosts, _, _ := m.pg.GetSetting(settingEgressDenyHosts)
+	m.traffic.SetEgressDeny(enabled, hosts)
+	if enabled && strings.TrimSpace(hosts) != "" {
+		log.Printf("[security] 出口 deny 已启用（违规自动暂停运行中任务）: %s", hosts)
+	}
+}
+
+// EgressDenySettings echoes back the deny list configuration for GET /api/settings.
+func (m *Manager) EgressDenySettings() (enabled bool, hosts string) {
+	enabled = m.pg.GetBool(settingEgressDenyEnabled, false)
+	hosts, _, _ = m.pg.GetSetting(settingEgressDenyHosts)
+	return enabled, strings.TrimSpace(hosts)
+}
 
 // ProxyAddr returns the egress proxy address agents route target traffic through:
 //   - capture ON  → the recording MITM proxy (which itself exits via the global
@@ -1683,6 +1729,19 @@ func deleteTaskFiles(dataDir, taskID string, explorationID int64) (bool, error) 
 		return deleted, err
 	}
 	return deleted, nil
+}
+
+// LiveTasks returns a snapshot of the live task objects (those still in the
+// manager's map). Used by the egress-violation breaker to pause every running
+// task — Traffic is process-wide, so a blocked request has no task attribution.
+func (m *Manager) LiveTasks() []*Task {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]*Task, 0, len(m.tasks))
+	for _, t := range m.tasks {
+		out = append(out, t)
+	}
+	return out
 }
 
 func (m *Manager) Task(id string) (*Task, bool) {

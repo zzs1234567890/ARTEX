@@ -39,6 +39,8 @@ var (
 		"规划者判定任务目标已达成并将任务置为 done，随后取消仍在运行的 Worker；这些意图会标记为 stopped，而不是失败")
 	AbortSettleDrainTimeout = cause("settle_drain_timeout", "任务超时收尾的等待时间已用尽",
 		"任务到达 timeout 后等待正在运行的 Worker 优雅收尾，但 90 秒 drain 宽限仍不足，因此执行硬取消；意图会标记为 exhausted，收尾阶段已经写入的事实和资产会保留")
+	AbortEgressViolation = cause("egress_violation", "检测到出口违规，任务已自动暂停",
+		"有运行中的任务尝试访问平台出口 deny 名单内的目标，记录代理已将其阻断（本地 403），熔断器随即自动暂停全部运行中任务；已产生的发现全部保留，人工核查后可恢复任务")
 
 	// Per-work context.
 	AbortKilledByPlanner = cause("killed_by_planner", "规划者终止了这条意图",

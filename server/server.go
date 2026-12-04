@@ -256,6 +256,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
+	// 出口违规熔断（反蜜罐 P0 阶段 3）：记录代理阻断 deny 名单请求后全量暂停运行任务。
+	s.m.SetEgressViolationHandler(s.pauseAllOnEgressViolation)
 	return s
 }
 
@@ -3289,6 +3291,11 @@ func (s *Server) settingsPayload() map[string]any {
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // 关闭时也回显一个合理默认值给 UI
 	}
+	egressDenyEnabled := false
+	egressDenyHosts := ""
+	if tr := s.m.Traffic(); tr != nil {
+		egressDenyEnabled, egressDenyHosts = s.m.EgressDenySettings()
+	}
 	return map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
 		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
@@ -3318,6 +3325,10 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),
+		// 出口 deny 名单（反蜜罐 P0 阶段 3）。默认关闭=仅可观测；开启后 deny 名单内
+		// 的目标请求在记录代理层本地 403，且每次违规自动暂停全部运行中任务。
+		"egress_deny_enabled": egressDenyEnabled,
+		"egress_deny_hosts":   egressDenyHosts,
 	}
 }
 
@@ -3372,6 +3383,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		WebSearchProxy   *string `json:"web_search_proxy"`   // 独立出口代理(http/https/socks5)；null=不改，""=清空
 		GlobalProxy      *string `json:"global_proxy"`       // 全局出口代理(http/https/socks5)；null=不改，""=清空(直连)
 		PythonInterp     *string `json:"python_interpreter"` // 自定义脚本工具的 python 解释器路径
+		// 出口 deny 名单（反蜜罐 P0 阶段 3）。hosts 为逗号/空格分隔的 host、".后缀"
+		// 或 CIDR；enabled=false 时仅可观测不阻断。改动即时生效，无需重启。
+		EgressDenyEnabled *bool   `json:"egress_deny_enabled"`
+		EgressDenyHosts   *string `json:"egress_deny_hosts"`
 		Workers          *int    `json:"workers"`            // 并发工作 agent 数(>0)；对之后启动的任务生效
 		// 任务并发上限:同时「运行中」的任务数上限。关闭=不限;开启后新建任务超限则排队,有空位自动启动。
 		ConcurrencyEnabled *bool `json:"task_concurrency_enabled"`
@@ -3476,6 +3491,22 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err.Error())
 			return
 		}
+	}
+	// 出口 deny 名单（反蜜罐 P0 阶段 3）:记录代理即时生效,违规自动暂停运行任务。
+	if req.EgressDenyEnabled != nil || req.EgressDenyHosts != nil {
+		if req.EgressDenyEnabled != nil {
+			if err := s.m.pg.SetBool(settingEgressDenyEnabled, *req.EgressDenyEnabled); err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+		}
+		if req.EgressDenyHosts != nil {
+			if err := s.m.pg.SetSetting(settingEgressDenyHosts, strings.TrimSpace(*req.EgressDenyHosts)); err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+		}
+		s.m.applyEgressDenySettings()
 	}
 	if req.LLMRecord != nil {
 		// 录制器每次调用读取该标志，切换即时生效，无需 applyLLM 重建。
