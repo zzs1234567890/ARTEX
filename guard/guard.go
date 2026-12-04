@@ -74,6 +74,17 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		_ = json.Unmarshal(ev.Input, &in)
 		cmd = in.Text
 	}
+	// 1B hardpolicy：代码级不可禁用策略，先于 DB 规则评估——DB 规则被全部删除
+	// 也拦得住"传输+执行组合"与"密钥外发"两类主干。命中直接 block（block 内部
+	// 自带审计记录），不进 applyIntercept。
+	if cmd != "" {
+		if id, hit := hardDeny(normalizeCmd(cmd)); hit {
+			return g.block(ev.ToolName, systemBlockMessage("平台管控：命中代码级安全策略（"+id+"），已拦截。"), cmd)
+		}
+	}
+	if scanSecrets(string(ev.Input)) {
+		return g.block(ev.ToolName, systemBlockMessage("平台管控：检测到密钥外发行为，已拦截。"), cmd)
+	}
 	g.record(ev.ToolName, "allow", "", cmd)
 	return g.applyIntercept(ctx, ev)
 }
