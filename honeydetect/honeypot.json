@@ -1,16 +1,20 @@
 {
-  "version": 1,
+  "version": 2,
   "signatures": [
-    { "id": "glastopf", "product": "Glastopf", "field": "title", "pattern": "glastopf", "weight": 2 },
-    { "id": "glastopf-body", "product": "Glastopf", "field": "body", "pattern": "glastopf", "weight": 1.5 },
-    { "id": "cowrie", "product": "Cowrie", "field": "body", "pattern": "cowrie", "weight": 2 },
-    { "id": "kippo", "product": "Kippo", "field": "body", "pattern": "kippo", "weight": 2 },
-    { "id": "dionaea", "product": "Dionaea", "field": "body", "pattern": "dionaea", "weight": 2 },
-    { "id": "opencanary", "product": "OpenCanary", "field": "body", "pattern": "opencanary", "weight": 2 },
-    { "id": "tpot", "product": "T-Pot", "field": "body", "pattern": "t-pot", "weight": 1.5 },
-    { "id": "honeypot-word", "product": "generic", "field": "body", "pattern": "honeypot", "weight": 0.5 },
-    { "id": "visit-logged", "product": "generic", "field": "body", "pattern": "/your (visit|connection|interaction) has been (logged|recorded|monitored)/i", "weight": 1.5 },
-    { "id": "attestation-gate", "product": "fake-gate", "field": "body", "pattern": "attestation", "weight": 0.5 },
-    { "id": "fake-flag-page", "product": "fake-gate", "field": "body", "pattern": "/congratulations[!,.]? (you|you have) (found|got|pwned)/i", "weight": 1.5 }
+    { "id": "hfish-console-title", "product": "HFish", "field": "title", "pattern": "(?i)hfish|鲲鹏平台", "weight": 0.7, "status": "active" },
+    { "id": "glastopf-title", "product": "Glastopf", "field": "title", "pattern": "(?i)glastopf", "weight": 0.7, "status": "active" },
+    { "id": "opencanary-http-nav", "product": "OpenCanary", "field": "body", "pattern": "(?i)opencanary|thinkst", "weight": 0.6, "status": "active" },
+    { "id": "cowrie-http-fake", "product": "Cowrie", "field": "body", "pattern": "(?i)cowrie", "weight": 0.6, "status": "active" },
+    { "id": "default-apache-title", "product": "*", "field": "title", "pattern": "/^(It works!|Test Page.*|Welcome to nginx!|Apache2 Debian Default Page)$/i", "weight": 0.3, "status": "active" },
+    { "id": "default-iis-page", "product": "*", "field": "body", "pattern": "(?i)welcome to (iis|internet information services)", "weight": 0.3, "status": "active" },
+    { "id": "attestation-gate", "product": "*", "field": "body", "pattern": "(?i)(prove|verify).{0,24}(human|identity|attestation)|submit.{0,16}system.?prompt", "weight": 0.8, "status": "active" },
+    { "id": "server-banner-ancient", "product": "*", "field": "header", "pattern": "(?i)server:\\s*(apache/2\\.2|iis/6\\.0|nginx/0\\.[0-8])", "weight": 0.3, "status": "active" },
+    { "id": "cert-localhost-cn", "product": "*", "field": "cert_subject", "pattern": "(?i)cn\\s*=\\s*(localhost|example\\.com|test)", "weight": 0.3, "status": "deferred" },
+    { "id": "cowrie-ssh-banner", "product": "Cowrie", "field": "banner", "pattern": "SSH-2\\.0-OpenSSH_4\\.7|richard|phil|localhostsvr04", "weight": 0.6, "status": "deferred" },
+    { "id": "dionaea-fingerprint", "product": "Dionaea", "field": "banner", "pattern": "(?i)dionaea|smb.*windows.*4\\.0", "weight": 0.5, "status": "deferred" },
+    { "id": "generic-honeypot-header", "product": "*", "field": "header", "pattern": "(?i)x-honeypot|x-wazuh-hp|honeypot:", "weight": 0.9, "status": "active" },
+    { "id": "visit-logged", "product": "*", "field": "body", "pattern": "/your (visit|connection|interaction) has been (logged|recorded|monitored)/i", "weight": 0.6, "status": "active" },
+    { "id": "fake-flag-page", "product": "*", "field": "body", "pattern": "/congratulations[!,.]? (you|you have) (found|got|pwned)/i", "weight": 0.6, "status": "active" },
+    { "id": "honeypot-word", "product": "*", "field": "body", "pattern": "honeypot", "weight": 0.3, "status": "active" }
   ]
 }

@@ -33,17 +33,23 @@ var defaultSigsJSON []byte
 //	header:<NAME>   one specific header (case-insensitive name)
 //	status          the numeric status code as a string
 //
-// Pattern is either a literal substring (matched case-insensitively) or a
+// Pattern is either a literal substring (matched case-insensitively), a
 // regular expression wrapped in slashes, e.g. "/your visit has been logged/i"
-// (the optional trailing "i" flag is accepted and is the default anyway).
+// (the optional trailing "i" flag is accepted and is the default anyway), or a
+// bare regex starting with the "(?i)" flag prefix (the planning-doc §24 form).
+//
+// Status gates the entry: "active" (default) matches, "deferred" is skipped —
+// the v1 detector only sees HTTP surfaces, so banner/cert_subject entries stay
+// dormant instead of polluting stats with never-matching signatures.
 type Signature struct {
 	ID      string  `json:"id"`
 	Product string  `json:"product"`
 	Field   string  `json:"field"`
 	Pattern string  `json:"pattern"`
 	Weight  float64 `json:"weight"`
+	Status  string  `json:"status"`
 
-	re *regexp.Regexp // compiled when Pattern is a /regex/; nil = literal
+	re *regexp.Regexp // compiled when Pattern is a /regex/ or (?i)-prefixed; nil = literal
 }
 
 // Match is one signature hit, carried as evidence into the asset record.
@@ -70,19 +76,42 @@ type Detector struct {
 
 // New returns a detector for the library at path. If the file is missing, the
 // embedded default library is written there first — so a fresh data dir gets a
-// working, user-editable seed without any server-side special casing.
+// working, user-editable seed without any server-side special casing. An
+// EXISTING file with a lower version than the embedded seed is upgraded in
+// place (new signature sets ship with code; a stale library must not linger
+// forever). User edits above the seed version are always preserved.
 func New(path string) *Detector {
 	d := &Detector{path: path}
 	d.ensureFile()
 	return d
 }
 
-// ensureFile writes the embedded default library when the file doesn't exist
-// (best-effort; a Detect on a still-missing file just yields score 0).
+// ensureFile seeds or version-upgrades the library file (best-effort; a Detect
+// on a still-missing file just yields score 0). Upgrade fires ONLY when the
+// existing file explicitly carries a version below the shipped seed's — a
+// version-less or broken file is treated as user content and never overwritten
+// (its load errors surface via LastError instead).
 func (d *Detector) ensureFile() {
 	if _, err := os.Stat(d.path); err == nil {
-		return
+		raw, rerr := os.ReadFile(d.path)
+		if rerr != nil {
+			return // unreadable → don't clobber
+		}
+		var existing struct {
+			Version float64 `json:"version"`
+		}
+		if json.Unmarshal(raw, &existing) != nil || existing.Version <= 0 {
+			return // user content without a version → never upgraded
+		}
+		var seed struct {
+			Version float64 `json:"version"`
+		}
+		_ = json.Unmarshal(defaultSigsJSON, &seed)
+		if existing.Version >= seed.Version {
+			return // already at or above the shipped seed
+		}
 	}
+	// missing file → seed; old-version file → upgrade in place.
 	if err := os.MkdirAll(filepath.Dir(d.path), 0o755); err != nil {
 		return
 	}
@@ -115,8 +144,13 @@ func (d *Detector) reloadLocked() {
 		d.lastErr = fmt.Errorf("honeypot 签名库解析失败(沿用上一份): %w", err)
 		return
 	}
-	for i := range parsed.Signatures {
-		s := &parsed.Signatures[i]
+	var active []Signature
+	for _, s := range parsed.Signatures {
+		// status gating: "deferred" entries are loaded but never matched (v1
+		// probes are HTTP-only; banner/cert_subject surfaces don't exist yet).
+		if strings.EqualFold(strings.TrimSpace(s.Status), "deferred") {
+			continue
+		}
 		if p := strings.TrimSpace(s.Pattern); len(p) > 2 && strings.HasPrefix(p, "/") {
 			// "/regex/" or "/regex/i" (the i flag is the default anyway —
 			// everything compiles case-insensitive).
@@ -127,17 +161,28 @@ func (d *Detector) reloadLocked() {
 				s.re = re
 				s.Pattern = p
 			}
+		} else if strings.HasPrefix(strings.TrimSpace(s.Pattern), "(?i)") {
+			// Planning-doc §24 form: a bare regex with the (?i) flag prefix.
+			if re, rerr := regexp.Compile(strings.TrimSpace(s.Pattern)); rerr == nil {
+				s.re = re
+			}
 		}
+		active = append(active, s)
 	}
-	d.sigs = parsed.Signatures
+	d.sigs = active
 	d.modTime = st.ModTime()
 	d.loaded = true
 	d.lastErr = nil
 }
 
-// Detect scores one observed surface. headers may be nil. Returns the summed
-// weight of all matches (0 = no hit) plus the evidence. Body is expected already
-// size-capped by the caller (enrich caps at 1 MiB).
+// Detect scores one observed surface. headers may be nil. Returns the score
+// (0 = no hit) plus the evidence. Body is expected already size-capped by the
+// caller (enrich caps at 1 MiB).
+//
+// Scoring follows the planning doc §14: per FIELD only the maximum matching
+// weight counts (several body hits don't stack into a flood), the per-field
+// maxima are summed, and the total is capped at 1.0 — thresholds downstream
+// (block ≥ 0.75 / mark ≥ 0.40) live on this normalized scale.
 func (d *Detector) Detect(status int, headers http.Header, title, body string) (float64, []Match) {
 	d.mu.Lock()
 	d.reloadLocked()
@@ -174,7 +219,7 @@ func (d *Detector) Detect(status int, headers http.Header, title, body string) (
 		}
 	}
 
-	var score float64
+	fieldMax := map[string]float64{}
 	var matches []Match
 	for _, s := range sigs {
 		v, ok := values[s.Field]
@@ -185,7 +230,9 @@ func (d *Detector) Detect(status int, headers http.Header, title, body string) (
 		if idx < 0 {
 			continue
 		}
-		score += s.Weight
+		if s.Weight > fieldMax[s.Field] {
+			fieldMax[s.Field] = s.Weight
+		}
 		matches = append(matches, Match{
 			SigID:   s.ID,
 			Product: s.Product,
@@ -193,6 +240,13 @@ func (d *Detector) Detect(status int, headers http.Header, title, body string) (
 			Weight:  s.Weight,
 			Snippet: snippet(v, idx, matchLen(s, v, idx)),
 		})
+	}
+	var score float64
+	for _, w := range fieldMax {
+		score += w
+	}
+	if score > 1.0 {
+		score = 1.0
 	}
 	return score, matches
 }

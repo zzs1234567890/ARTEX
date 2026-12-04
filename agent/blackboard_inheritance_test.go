@@ -469,9 +469,9 @@ func TestGraphOverviewIncludesHoneypotAssets(t *testing.T) {
 		}
 	}
 
-	// Score it (single-signal magnitude 7.0 = block level in the real pipeline).
+	// Score it (block level: §14 threshold 0.75).
 	if err := assets.MergeExtra(id, map[string]any{
-		"honeypot_score":    7.0,
+		"honeypot_score":    0.9,
 		"honeypot_evidence": []map[string]any{{"sig": "glastopf", "weight": 2}},
 		"honeypot_at":       "2026-12-05T01:02:10+08:00",
 	}); err != nil {

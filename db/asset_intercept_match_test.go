@@ -156,9 +156,9 @@ func TestHoneypotAssetGate(t *testing.T) {
 	d, av2, _ := testSetup(t)
 	defer d.Close()
 
-	blockedID := honeypotGateAsset(t, d, av2, "https://block-hp.example.com/", 3.5)
+	blockedID := honeypotGateAsset(t, d, av2, "https://block-hp.example.com/", 0.85)
 	defer deleteAsset(d, blockedID)
-	suspectID := honeypotGateAsset(t, d, av2, "https://mark-hp.example.com/", 2.0)
+	suspectID := honeypotGateAsset(t, d, av2, "https://mark-hp.example.com/", 0.5)
 	defer deleteAsset(d, suspectID)
 	cleanID := honeypotGateAsset(t, d, av2, "https://no-hp.example.com/", 0)
 	defer deleteAsset(d, cleanID)
@@ -191,8 +191,8 @@ func TestHoneypotAssetGate(t *testing.T) {
 	for _, a := range assets {
 		byID[a.ID] = a
 	}
-	if got := byID[blockedID].HoneypotScoreOf(); got != 3.5 {
-		t.Fatalf("blocked score want 3.5, got %.1f", got)
+	if got := byID[blockedID].HoneypotScoreOf(); got != 0.85 {
+		t.Fatalf("blocked score want 0.85, got %.2f", got)
 	}
 	if !byID[suspectID].HoneypotSuspect() || byID[suspectID].HoneypotScoreOf() >= HoneypotBlockScore {
 		t.Fatalf("suspect must be mark-level: score=%.1f", byID[suspectID].HoneypotScoreOf())
@@ -208,9 +208,9 @@ func TestListHoneypotAssets(t *testing.T) {
 	d, av2, _ := testSetup(t)
 	defer d.Close()
 
-	hi := honeypotGateAsset(t, d, av2, "https://hp-high.example.com/", 4.0)
+	hi := honeypotGateAsset(t, d, av2, "https://hp-high.example.com/", 0.9)
 	defer deleteAsset(d, hi)
-	lo := honeypotGateAsset(t, d, av2, "https://hp-low.example.com/", 1.2)
+	lo := honeypotGateAsset(t, d, av2, "https://hp-low.example.com/", 0.45)
 	defer deleteAsset(d, lo)
 	if err := av2.MergeExtra(hi, map[string]any{"honeypot_evidence": []map[string]any{{"sig": "glastopf", "weight": 2}}}); err != nil {
 		t.Fatal(err)
@@ -239,13 +239,13 @@ func TestListHoneypotAssets(t *testing.T) {
 		t.Fatalf("evidence not passed through: %s", hiRow.Evidence)
 	}
 	// Threshold filter excludes below-mark scores.
-	strict, err := av2.ListHoneypotAssets(3.0, 20)
+	strict, err := av2.ListHoneypotAssets(0.75, 20)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, r := range strict {
 		if r.ID == lo {
-			t.Fatal("1.2-scored asset must not appear above a 3.0 threshold")
+			t.Fatal("0.45-scored asset must not appear above a 0.75 threshold")
 		}
 	}
 }

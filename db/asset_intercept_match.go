@@ -168,12 +168,14 @@ func (a *Asset) InterceptLabel() string {
 //     CheckAssetsIntercept), enforcing "log only, don't dig deeper".
 //   - ≥ HoneypotMarkScore (any single named signal) → surfaced to the planner
 //     via the honeypot_assets overview list; NOT blocked by itself.
+//
 // Note: insert_assets passes RAW inputs (not yet persisted, no score yet), so
 // the honeypot gate naturally only applies to already-scored assets referenced
 // by id — new assets get scored by the enrich probe after insertion.
 const (
-	HoneypotBlockScore = 3.0
-	HoneypotMarkScore  = 1.0
+	// 处置阈值（规划 §14，0-1 归一化刻度）：候选封锁 0.75、标记降级 0.40。
+	HoneypotBlockScore = 0.75
+	HoneypotMarkScore  = 0.40
 )
 
 // HoneypotScoreOf reads extra.honeypot_score (0 when absent/invalid).
@@ -251,6 +253,7 @@ func (s *AssetStore) ListAssetInterceptRules() ([]AssetInterceptRule, error) {
 //  1. 蜜罐闸门：extra.honeypot_score ≥ HoneypotBlockScore → 拒绝（只登记不深入），
 //     优先于白名单——进了 allowlist 的诱饵同样封锁。
 //  2. 规则闸门：命中全局∪任务 block → 拒绝；任务级 allow 有启用项且都不命中 → 拒绝。
+//
 // 无 id 时快速返回。用全局 GetByIDs（不受任务范围过滤）以保证拦截不被 scope 削弱。
 func (s *AssetStore) CheckAssetsIntercept(taskID int64, ids []int64) ([]AssetInterceptHit, error) {
 	if len(ids) == 0 {
