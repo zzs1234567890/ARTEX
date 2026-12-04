@@ -113,6 +113,16 @@ func run() int {
 	}
 	log.Printf("[config] skill 目录: %s", skillDir)
 	srv := server.New(ctx, mgr, skillDir, *dataDir, config.BaseDir())
+
+	// Anti-honeypot P0 stage 2: after server.New has consumed the env-based LLM
+	// config (agent.FromEnv) and the PG DSN override (config.Load), scrub the
+	// credential variables from the process environment. norma seeds worker
+	// subprocess env from os.Environ(), so leaving the keys set would hand the
+	// LLM key / DB DSN to every LLM-generated command. ARTEX_UPDATE_GITHUB_TOKEN
+	// is kept on purpose (selfupdate reads it lazily).
+	if cleared := agent.ScrubCredentialEnv(); len(cleared) > 0 {
+		log.Printf("[security] 已清除进程环境变量中的平台凭据（不再被子进程继承）: %v", cleared)
+	}
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),
