@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -90,7 +91,7 @@ func TestTLSVerificationPinsMITMCA(t *testing.T) {
 		}
 		return ""
 	}
-	client := buildClient(nil, caFile)
+	client := buildClient(nil, caFile, false)
 
 	// Recording OFF (caFile="") → system roots only → both self-signed fail closed.
 	_, err := client.Get(third.URL)
@@ -111,28 +112,6 @@ func TestTLSVerificationPinsMITMCA(t *testing.T) {
 	if _, err = client.Get(third.URL); err == nil || !isTLSVerifyError(err) {
 		t.Fatalf("a third-party cert must still fail while recording, got: %v", err)
 	}
-}
-
-func isTLSVerifyError(err error) bool {
-	if err == nil {
-		return false
-	}
-	// Message check first: the error chain may pass through links without Unwrap.
-	if s := err.Error(); strings.Contains(s, "certificate") || strings.Contains(s, "x509") || strings.Contains(s, "验证锚") {
-		return true
-	}
-	for e := err; e != nil; {
-		if _, ok := e.(*tls.CertificateVerificationError); ok {
-			return true
-		}
-		type unwrapper interface{ Unwrap() error }
-		u, ok := e.(unwrapper)
-		if !ok {
-			return false
-		}
-		e = u.Unwrap()
-	}
-	return false
 }
 
 func TestHoneypotPatchShape(t *testing.T) {
@@ -159,5 +138,49 @@ func TestHoneypotPatchShape(t *testing.T) {
 	// Zero score → no patch (absence of mark, consumers treat as unknown).
 	if honeypotPatch(0, nil) != nil {
 		t.Fatal("zero score must not produce a patch")
+	}
+}
+
+// TestLenientFallbackKeepsCoverage covers the stage-4 amendment: after the
+// fail-closed TLS fix, self-signed targets in direct mode are retried with the
+// lenient client (original coverage restored) — doHTTP then marks the result
+// tls_unverified and skips honeypot scoring; the marking/scoring split itself is
+// DB-dependent, so this test pins the client-level behavior only.
+func TestLenientFallbackKeepsCoverage(t *testing.T) {
+	cert, key := selfSignedCertPEM(t, "self-signed-target")
+	srv := startTLSServer(t, cert, key)
+	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Server", "glastopf") // would score if fed to the detector
+		w.Write([]byte("<html>Welcome to Glastopf</html>"))
+	})
+
+	strict := buildClient(nil, func() string { return "" }, false)
+	lenient := buildClient(nil, func() string { return "" }, true)
+
+	// Strict client rejects (fail-closed unchanged).
+	_, err := strict.Get(srv.URL)
+	if err == nil || !isTLSVerifyError(err) {
+		t.Fatalf("strict client must still reject self-signed, got: %v", err)
+	}
+
+	// Lenient client reaches it (original coverage restored).
+	resp, err := lenient.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("lenient fallback must reach self-signed target: %v", err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(b), "Glastopf") {
+		t.Fatalf("unexpected body: %q", b)
+	}
+
+	// isTLSVerifyError must NOT match plain transport errors — those get no
+	// second attempt (no double timeout on unreachable hosts).
+	_, err = strict.Get("http://127.0.0.1:1/")
+	if err == nil {
+		t.Skip("port 1 unexpectedly connectable")
+	}
+	if isTLSVerifyError(err) {
+		t.Fatalf("plain transport error must not be classified as TLS verify error: %v", err)
 	}
 }

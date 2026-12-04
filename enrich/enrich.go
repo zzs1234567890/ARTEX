@@ -47,9 +47,15 @@ type job struct {
 type Engine struct {
 	as     *db.AssetStore
 	resolv *dnsx.DNSX
-	client *http.Client
-	caFile func() string // MITM CA cert path; "" = not recording (fail-closed to system roots)
-	detect *honeydetect.Detector
+	client *http.Client // strict: fail-closed TLS verification (see buildClient)
+	// clientLenient: InsecureSkipVerify fallback used ONLY after the strict
+	// client fails with a TLS verification error (self-signed / private-CA
+	// targets in direct mode). Content fetched through it keeps the original
+	// enrichment coverage but is marked tls_unverified and NEVER feeds the
+	// honeypot detector — untrusted bytes must not produce a trust decision.
+	clientLenient *http.Client
+	caFile        func() string // MITM CA cert path; "" = not recording (fail-closed to system roots)
+	detect        *honeydetect.Detector
 
 	jobs   chan job
 	cool   sync.Map // dedup/cooldown: "kind:id" -> time.Time (last run)
@@ -89,13 +95,14 @@ func New(as *db.AssetStore, proxy func() string, caFile func() string, sigPath s
 		detect = honeydetect.New(sigPath)
 	}
 	e := &Engine{
-		as:     as,
-		resolv: resolv,
-		client: buildClient(proxy, caFile),
-		caFile: caFile,
-		detect: detect,
-		jobs:   make(chan job, queueSize),
-		closed: make(chan struct{}),
+		as:            as,
+		resolv:        resolv,
+		client:        buildClient(proxy, caFile, false),
+		clientLenient: buildClient(proxy, nil, true),
+		caFile:        caFile,
+		detect:        detect,
+		jobs:          make(chan job, queueSize),
+		closed:        make(chan struct{}),
 	}
 	for i := 0; i < workers; i++ {
 		go e.worker()
@@ -110,34 +117,39 @@ func New(as *db.AssetStore, proxy func() string, caFile func() string, sigPath s
 // §7.3 — replaces the old hardcoded InsecureSkipVerify): while recording, certs
 // must chain to the MITM CA re-signed by OUR proxy (a third-party intercept or a
 // rogue upstream fails verification); when not recording, the system root pool
-// applies. Self-signed targets therefore fail to probe in direct mode — best-effort
-// enrichment loses those, which is the honest trade.
-func buildClient(proxy, caFile func() string) *http.Client {
+// applies. lenient=true drops VerifyConnection entirely (plain
+// InsecureSkipVerify) — used only as the post-failure fallback client so
+// self-signed targets keep their original enrichment coverage; see doHTTP for
+// how lenient results are contained (marked, never scored).
+func buildClient(proxy, caFile func() string, lenient bool) *http.Client {
+	tlsCfg := &tls.Config{
+		// VerifyConnection below owns the whole verification (InsecureSkipVerify
+		// only switches off the default chain build — nothing is skipped).
+		InsecureSkipVerify: true,
+	}
+	if !lenient {
+		tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return errors.New("tls: no server certificate")
+			}
+			pool, err := loadCAPool(caFile)
+			if err != nil {
+				return fmt.Errorf("tls: 验证锚不可用（recording 代理 CA 未就绪）: %w", err)
+			}
+			opts := x509.VerifyOptions{
+				DNSName:       cs.ServerName,
+				Roots:         pool,
+				Intermediates: x509.NewCertPool(),
+			}
+			for _, c := range cs.PeerCertificates[1:] {
+				opts.Intermediates.AddCert(c)
+			}
+			_, err = cs.PeerCertificates[0].Verify(opts)
+			return err
+		}
+	}
 	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{
-			// VerifyConnection below owns the whole verification (InsecureSkipVerify
-			// only switches off the default chain build — nothing is skipped).
-			InsecureSkipVerify: true,
-			VerifyConnection: func(cs tls.ConnectionState) error {
-				if len(cs.PeerCertificates) == 0 {
-					return errors.New("tls: no server certificate")
-				}
-				pool, err := loadCAPool(caFile)
-				if err != nil {
-					return fmt.Errorf("tls: 验证锚不可用（recording 代理 CA 未就绪）: %w", err)
-				}
-				opts := x509.VerifyOptions{
-					DNSName:       cs.ServerName,
-					Roots:         pool,
-					Intermediates: x509.NewCertPool(),
-				}
-				for _, c := range cs.PeerCertificates[1:] {
-					opts.Intermediates.AddCert(c)
-				}
-				_, err = cs.PeerCertificates[0].Verify(opts)
-				return err
-			},
-		},
+		TLSClientConfig:     tlsCfg,
 		DisableKeepAlives:   true,
 		TLSHandshakeTimeout: httpTimeout,
 	}
@@ -179,6 +191,29 @@ func loadCAPool(caFile func() string) (*x509.CertPool, error) {
 	}
 	// not recording → verify against system roots (nil Roots = system pool)
 	return nil, nil
+}
+
+// isTLSVerifyError reports whether err (unwrapped) is a TLS certificate
+// verification failure — the only failure class worth a lenient retry.
+func isTLSVerifyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	// Message check first: the error chain may pass through links without Unwrap.
+	if s := err.Error(); strings.Contains(s, "certificate") || strings.Contains(s, "x509") || strings.Contains(s, "验证锚") {
+		return true
+	}
+	for e := err; e != nil; {
+		if _, ok := e.(*tls.CertificateVerificationError); ok {
+			return true
+		}
+		u, ok := e.(interface{ Unwrap() error })
+		if !ok {
+			return false
+		}
+		e = u.Unwrap()
+	}
+	return false
 }
 
 // ResolveDomain enqueues a DNS resolution for a domain asset (ungated). host is the
@@ -299,6 +334,16 @@ func (e *Engine) doHTTP(id int64, rawURL string) {
 	}
 	req.Header.Set("User-Agent", "artex-enrich/1.0")
 	resp, err := e.client.Do(req)
+	verified := true
+	if err != nil && isTLSVerifyError(err) && e.clientLenient != nil {
+		// Strict verification rejected the certificate (self-signed / private CA
+		// in direct mode, or a broken verification anchor). Retry with the
+		// lenient client to keep the ORIGINAL enrichment coverage (pre-P1
+		// behavior) — but the result is untrusted: it is marked tls_unverified
+		// and excluded from honeypot scoring below.
+		verified = false
+		resp, err = e.clientLenient.Do(req)
+	}
 	if err != nil {
 		return
 	}
@@ -314,6 +359,15 @@ func (e *Engine) doHTTP(id int64, rawURL string) {
 		PageTitle:     title,
 	})
 	if err != nil {
+		return
+	}
+	if !verified {
+		// Local observation (TLS handshake outcome) is trustworthy even though
+		// the response body is not — and is itself a weak honeypot signal.
+		if merr := e.as.MergeExtra(assetID, map[string]any{"tls_unverified": true}); merr != nil {
+			log.Printf("[enrich] tls_unverified 标记写回失败 asset=%d: %v", assetID, merr)
+		}
+		log.Printf("[enrich] TLS 校验失败已降级探测 url=%s（内容不参与蜜罐打分）", rawURL)
 		return
 	}
 	e.scoreHoneypot(assetID, statusCode, resp.Header, title, body)
