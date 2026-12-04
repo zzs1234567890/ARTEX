@@ -1385,6 +1385,21 @@ func (s *AssetStore) GetByIDs(ids []int64) ([]*Asset, error) {
 	return scanAssets(rows)
 }
 
+// MergeExtra shallow-merges a patch into one asset's extra JSONB (zero-migration
+// extension point — anti-honeypot P1 writes honeypot_score / honeypot_evidence /
+// honeypot_at through it). Existing keys not present in the patch are preserved.
+func (s *AssetStore) MergeExtra(id int64, patch map[string]any) error {
+	if id <= 0 || len(patch) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(patch)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE assets SET extra = COALESCE(extra,'{}'::jsonb) || $1::jsonb WHERE id = $2`, b, id)
+	return err
+}
+
 // DeleteByCompanyID hard-deletes all assets belonging to a company. Returns rows deleted.
 func (s *AssetStore) DeleteByCompanyID(companyID int64) (int64, error) {
 	res, err := s.db.Exec(`DELETE FROM assets WHERE company_id = $1`, companyID)

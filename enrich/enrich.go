@@ -8,11 +8,15 @@ package enrich
 
 import (
 	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
 	"html"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -20,6 +24,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/honeydetect"
 
 	"github.com/miekg/dns"
 	"github.com/projectdiscovery/dnsx/libs/dnsx"
@@ -43,6 +48,8 @@ type Engine struct {
 	as     *db.AssetStore
 	resolv *dnsx.DNSX
 	client *http.Client
+	caFile func() string // MITM CA cert path; "" = not recording (fail-closed to system roots)
+	detect *honeydetect.Detector
 
 	jobs   chan job
 	cool   sync.Map // dedup/cooldown: "kind:id" -> time.Time (last run)
@@ -58,9 +65,12 @@ const (
 
 // New builds the engine. proxy() returns the recording-proxy address to route HTTP
 // probes through (so they land in the traffic store), evaluated per request so the
-// runtime traffic-capture toggle takes effect live; "" = direct. Returns a usable
-// engine even if the resolver fails to init (DNS becomes a no-op).
-func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
+// runtime traffic-capture toggle takes effect live; "" = direct. caFile() returns
+// the MITM CA cert path for TLS verification (also evaluated per handshake);
+// "" = not recording → system roots only. sigPath is the honeypot signature
+// library ("" disables honeypot scoring). Returns a usable engine even if the
+// resolver fails to init (DNS becomes a no-op).
+func New(as *db.AssetStore, proxy func() string, caFile func() string, sigPath string, workers int) *Engine {
 	if workers <= 0 {
 		workers = 4
 	}
@@ -74,10 +84,16 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 		log.Printf("[enrich] dnsx 初始化失败，DNS 解析停用：%v", err)
 		resolv = nil
 	}
+	var detect *honeydetect.Detector
+	if strings.TrimSpace(sigPath) != "" {
+		detect = honeydetect.New(sigPath)
+	}
 	e := &Engine{
 		as:     as,
 		resolv: resolv,
-		client: buildClient(proxy),
+		client: buildClient(proxy, caFile),
+		caFile: caFile,
+		detect: detect,
 		jobs:   make(chan job, queueSize),
 		closed: make(chan struct{}),
 	}
@@ -88,12 +104,40 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 }
 
 // buildClient returns an HTTP client that dials via the recording proxy (resolved
-// per-request via proxy(), so the traffic-capture toggle applies live) and skips
-// TLS verification (the proxy re-signs with its MITM CA; targets are often
-// self-signed — this is a pentest probe).
-func buildClient(proxy func() string) *http.Client {
+// per-request via proxy(), so the traffic-capture toggle applies live).
+//
+// TLS verification is fail-closed and evaluated per handshake (anti-honeypot P0
+// §7.3 — replaces the old hardcoded InsecureSkipVerify): while recording, certs
+// must chain to the MITM CA re-signed by OUR proxy (a third-party intercept or a
+// rogue upstream fails verification); when not recording, the system root pool
+// applies. Self-signed targets therefore fail to probe in direct mode — best-effort
+// enrichment loses those, which is the honest trade.
+func buildClient(proxy, caFile func() string) *http.Client {
 	tr := &http.Transport{
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+		TLSClientConfig: &tls.Config{
+			// VerifyConnection below owns the whole verification (InsecureSkipVerify
+			// only switches off the default chain build — nothing is skipped).
+			InsecureSkipVerify: true,
+			VerifyConnection: func(cs tls.ConnectionState) error {
+				if len(cs.PeerCertificates) == 0 {
+					return errors.New("tls: no server certificate")
+				}
+				pool, err := loadCAPool(caFile)
+				if err != nil {
+					return fmt.Errorf("tls: 验证锚不可用（recording 代理 CA 未就绪）: %w", err)
+				}
+				opts := x509.VerifyOptions{
+					DNSName:       cs.ServerName,
+					Roots:         pool,
+					Intermediates: x509.NewCertPool(),
+				}
+				for _, c := range cs.PeerCertificates[1:] {
+					opts.Intermediates.AddCert(c)
+				}
+				_, err = cs.PeerCertificates[0].Verify(opts)
+				return err
+			},
+		},
 		DisableKeepAlives:   true,
 		TLSHandshakeTimeout: httpTimeout,
 	}
@@ -112,6 +156,29 @@ func buildClient(proxy func() string) *http.Client {
 		// cap redirects; keep them within scope by re-checking at probe time
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+}
+
+// loadCAPool builds the verification root pool from the MITM CA file, fresh per
+// handshake so a capture toggle or CA rotation applies without a restart. When
+// caFile() returns "" (capture off / no recording proxy) it falls back to the
+// SYSTEM pool — never an empty pool (which would reject everything) and never a
+// skip (which would trust anything).
+func loadCAPool(caFile func() string) (*x509.CertPool, error) {
+	if caFile != nil {
+		if path := strings.TrimSpace(caFile()); path != "" {
+			data, err := os.ReadFile(path)
+			if err == nil {
+				pool := x509.NewCertPool()
+				if pool.AppendCertsFromPEM(data) {
+					return pool, nil
+				}
+				return nil, fmt.Errorf("CA 文件无可解析证书: %s", path)
+			}
+			return nil, err
+		}
+	}
+	// not recording → verify against system roots (nil Roots = system pool)
+	return nil, nil
 }
 
 // ResolveDomain enqueues a DNS resolution for a domain asset (ungated). host is the
@@ -240,12 +307,50 @@ func (e *Engine) doHTTP(id int64, rawURL string) {
 	statusCode := resp.StatusCode
 	bodyLen := int64(len(body))
 	title := extractTitle(body)
-	_, _ = e.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
+	assetID, err := e.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
 		URL:           rawURL,
 		StatusCode:    &statusCode,
 		ContentLength: &bodyLen,
 		PageTitle:     title,
 	})
+	if err != nil {
+		return
+	}
+	e.scoreHoneypot(assetID, statusCode, resp.Header, title, body)
+}
+
+// scoreHoneypot runs the L1 static detector over the probe result and, on any
+// hit, merges honeypot_score / honeypot_evidence / honeypot_at into the asset's
+// extra JSONB (anti-honeypot P1 stage 4). Zero score writes nothing — absence of
+// a mark is not proof of safety, and consumers (planner discipline / asset gate)
+// treat it accordingly. Best-effort: a write error only logs.
+func (e *Engine) scoreHoneypot(id int64, status int, headers http.Header, title string, body []byte) {
+	if e.detect == nil || id0(id) {
+		return
+	}
+	score, matches := e.detect.Detect(status, headers, title, string(body))
+	patch := honeypotPatch(score, matches)
+	if patch == nil {
+		return
+	}
+	if err := e.as.MergeExtra(id, patch); err != nil {
+		log.Printf("[enrich] honeypot 评分写回失败 asset=%d: %v", id, err)
+		return
+	}
+	log.Printf("[enrich] honeypot 疑似命中 asset=%d score=%.1f sigs=%d", id, score, len(matches))
+}
+
+// honeypotPatch builds the extra JSONB patch for a detected honeypot surface,
+// or nil when nothing matched. Pure — unit-tested without a DB.
+func honeypotPatch(score float64, matches []honeydetect.Match) map[string]any {
+	if score <= 0 || len(matches) == 0 {
+		return nil
+	}
+	return map[string]any{
+		"honeypot_score":    score,
+		"honeypot_evidence": matches,
+		"honeypot_at":       time.Now().Format(time.RFC3339),
+	}
 }
 
 func extractTitle(body []byte) string {

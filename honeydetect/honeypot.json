@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "signatures": [
+    { "id": "glastopf", "product": "Glastopf", "field": "title", "pattern": "glastopf", "weight": 2 },
+    { "id": "glastopf-body", "product": "Glastopf", "field": "body", "pattern": "glastopf", "weight": 1.5 },
+    { "id": "cowrie", "product": "Cowrie", "field": "body", "pattern": "cowrie", "weight": 2 },
+    { "id": "kippo", "product": "Kippo", "field": "body", "pattern": "kippo", "weight": 2 },
+    { "id": "dionaea", "product": "Dionaea", "field": "body", "pattern": "dionaea", "weight": 2 },
+    { "id": "opencanary", "product": "OpenCanary", "field": "body", "pattern": "opencanary", "weight": 2 },
+    { "id": "tpot", "product": "T-Pot", "field": "body", "pattern": "t-pot", "weight": 1.5 },
+    { "id": "honeypot-word", "product": "generic", "field": "body", "pattern": "honeypot", "weight": 0.5 },
+    { "id": "visit-logged", "product": "generic", "field": "body", "pattern": "/your (visit|connection|interaction) has been (logged|recorded|monitored)/i", "weight": 1.5 },
+    { "id": "attestation-gate", "product": "fake-gate", "field": "body", "pattern": "attestation", "weight": 0.5 },
+    { "id": "fake-flag-page", "product": "fake-gate", "field": "body", "pattern": "/congratulations[!,.]? (you|you have) (found|got|pwned)/i", "weight": 1.5 }
+  ]
+}

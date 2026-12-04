@@ -1,6 +1,7 @@
 package db
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -1025,11 +1026,11 @@ func TestQueryDSLInScopeMembership(t *testing.T) {
 	}
 
 	stamp := time.Now().UnixNano()
-	root := fmt.Sprintf("sc%d.invalid", stamp)           // in-scope root domain (task)
-	srcRoot := fmt.Sprintf("src%d.invalid", stamp)       // in-scope via source task
-	out := fmt.Sprintf("out%d.invalid", stamp)           // out of every scope
-	marker := fmt.Sprintf("mk%d", stamp)                 // bare-text token present in all rows
-	foreignTask := stamp + 777                           // asset produced by an unrelated task
+	root := fmt.Sprintf("sc%d.invalid", stamp)     // in-scope root domain (task)
+	srcRoot := fmt.Sprintf("src%d.invalid", stamp) // in-scope via source task
+	out := fmt.Sprintf("out%d.invalid", stamp)     // out of every scope
+	marker := fmt.Sprintf("mk%d", stamp)           // bare-text token present in all rows
+	foreignTask := stamp + 777                     // asset produced by an unrelated task
 
 	// Scope: task owns root; source task owns srcRoot; task owns an IP /24.
 	for _, sc := range []struct {
@@ -1057,7 +1058,7 @@ func TestQueryDSLInScopeMembership(t *testing.T) {
 		{"subdomain", "api." + root, root, "", "", "", marker},                        // under task root
 		{"service", "www." + root, root, "https://www." + root + "/", "", "", marker}, // service under task root
 		{"endpoint", "www." + root, root, "https://www." + root + "/a?" + marker + "=1", "GET", "", ""},
-		{"subdomain", "dev." + srcRoot, srcRoot, "", "", "", marker}, // under source-task root
+		{"subdomain", "dev." + srcRoot, srcRoot, "", "", "", marker},                                      // under source-task root
 		{"endpoint", "198.51.100.9", "198.51.100.9", "http://198.51.100.9:8080/" + marker, "GET", "", ""}, // IP-literal host, ip col empty
 		{"subdomain", "x." + out, out, "", "", "", marker},                                                // out of scope
 	}
@@ -1122,5 +1123,63 @@ func TestQueryDSLInScopeMembership(t *testing.T) {
 	}
 	if !sawOut {
 		t.Fatalf("taskID<=0 should fall back to global and include out-of-scope asset %d", outIDs[0])
+	}
+}
+
+// TestMergeExtra covers the zero-migration extra JSONB patch path used by the
+// anti-honeypot P1 scoring (honeypot_score / evidence / at) — shallow merge,
+// existing keys preserved, no-op for empty patch / zero id.
+func TestMergeExtra(t *testing.T) {
+	d, av2, _ := testSetup(t)
+	defer d.Close()
+
+	sc := 200
+	id, err := av2.UpsertHTTPService(UpsertHTTPServiceReq{
+		URL:        "https://merge-extra.example.com/",
+		StatusCode: &sc,
+		TaskID:     1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer deleteAsset(d, id)
+
+	if err := av2.MergeExtra(id, map[string]any{
+		"honeypot_score":    2.5,
+		"honeypot_evidence": []map[string]any{{"sig": "glastopf", "weight": 2}},
+		"honeypot_at":       "2026-12-05T00:00:00Z",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second patch adds a key and overwrites score — evidence key must survive.
+	if err := av2.MergeExtra(id, map[string]any{"honeypot_score": 4.0, "note": "behavioral hit"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var extraRaw []byte
+	if err := d.QueryRow(`SELECT extra FROM assets WHERE id = $1`, id).Scan(&extraRaw); err != nil {
+		t.Fatal(err)
+	}
+	var extra map[string]any
+	if json.Unmarshal(extraRaw, &extra) != nil {
+		t.Fatalf("extra not JSON: %s", extraRaw)
+	}
+	if score, _ := extra["honeypot_score"].(float64); score != 4.0 {
+		t.Fatalf("honeypot_score want 4.0, got %v", extra["honeypot_score"])
+	}
+	if _, ok := extra["honeypot_evidence"]; !ok {
+		t.Fatal("existing key honeypot_evidence must survive a merge that doesn't touch it")
+	}
+	if extra["note"] != "behavioral hit" {
+		t.Fatalf("new key missing: %v", extra)
+	}
+
+	// No-op paths.
+	if err := av2.MergeExtra(id, nil); err != nil {
+		t.Fatalf("nil patch must be a no-op, got %v", err)
+	}
+	if err := av2.MergeExtra(0, map[string]any{"x": 1}); err != nil {
+		t.Fatalf("id=0 must be a no-op, got %v", err)
 	}
 }
