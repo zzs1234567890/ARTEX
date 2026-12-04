@@ -10,8 +10,10 @@ package guard
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/intercept"
@@ -34,6 +36,7 @@ type Guard struct {
 	attrib      map[string]int // failure attribution counts (Observer / G5)
 	reg         *hook.Registry
 	interceptor *intercept.Interceptor // optional; nil disables user-configured rules
+	budget      atomic.Pointer[TaskBudget] // optional task token budget (nil = off)
 }
 
 // New creates a Guard without user-configured intercept rules (used for pentest
@@ -55,6 +58,14 @@ func newGuard(ic *intercept.Interceptor) *Guard {
 func (g *Guard) Hooks() *hook.Registry { return g.reg }
 
 func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
+	// 任务 token 预算（阶段 3）：耗尽后仅放行写回类工具，执行类一律拒绝——
+	// 模型失去执行手段但保留 checkpoint 手段，自然输出总结后正常收尾（软收尾，
+	// 不硬杀）。检查放在一切策略之前：超限后连 DB 规则的 ask 也不再打扰。
+	if g.budgetExhausted() && !writeBackTools[ev.ToolName] {
+		msg := fmt.Sprintf("平台管控：任务 token 预算已耗尽（%s，input+output 口径）。执行类工具已全部停用，仅允许 record_fact / report_finding / insert_assets / add_hint 写回。请立即把你已识别但还没写回的内容写回，然后输出一句话总结结束。",
+			g.budgetStatus())
+		return g.block(ev.ToolName, "task-token-budget: "+msg, "")
+	}
 	// Extract the shell-command surface for the audit log: Bash + the interactive-shell
 	// tools (shell_open's command, shell_send's text). Destructive/exfil gating is no
 	// longer hard-coded here — it now lives in the DB intercept rules, evaluated by

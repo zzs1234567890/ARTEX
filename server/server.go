@@ -3296,6 +3296,12 @@ func (s *Server) settingsPayload() map[string]any {
 	if tr := s.m.Traffic(); tr != nil {
 		egressDenyEnabled, egressDenyHosts = s.m.EgressDenySettings()
 	}
+	maxTaskTokens := defaultMaxTaskTokens
+	if v, ok, _ := s.m.pg.GetSetting(settingMaxTaskTokens); ok {
+		if n, perr := strconv.Atoi(strings.TrimSpace(v)); perr == nil {
+			maxTaskTokens = n
+		}
+	}
 	return map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
 		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
@@ -3329,6 +3335,10 @@ func (s *Server) settingsPayload() map[string]any {
 		// 的目标请求在记录代理层本地 403，且每次违规自动暂停全部运行中任务。
 		"egress_deny_enabled": egressDenyEnabled,
 		"egress_deny_hosts":   egressDenyHosts,
+		// 任务 token 预算（反蜜罐 P0 阶段 3）：单任务累计 input+output 上限（cache
+		// 不计）。默认 100 万；0=关闭。耗尽后执行类工具停用、写回类保留（软收尾）。
+		// 每 run 开始读取，下一次 run 生效。
+		"max_task_tokens": maxTaskTokens,
 	}
 }
 
@@ -3387,6 +3397,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// 或 CIDR；enabled=false 时仅可观测不阻断。改动即时生效，无需重启。
 		EgressDenyEnabled *bool   `json:"egress_deny_enabled"`
 		EgressDenyHosts   *string `json:"egress_deny_hosts"`
+		// 任务 token 预算（反蜜罐 P0 阶段 3）。0=关闭；>0=单任务累计 input+output
+		// 上限。每次 run 开始读取，下一次 run 生效（无需热更钩子）。
+		MaxTaskTokens *int `json:"max_task_tokens"`
 		Workers          *int    `json:"workers"`            // 并发工作 agent 数(>0)；对之后启动的任务生效
 		// 任务并发上限:同时「运行中」的任务数上限。关闭=不限;开启后新建任务超限则排队,有空位自动启动。
 		ConcurrencyEnabled *bool `json:"task_concurrency_enabled"`
@@ -3507,6 +3520,17 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.m.applyEgressDenySettings()
+	}
+	if req.MaxTaskTokens != nil {
+		if *req.MaxTaskTokens < 0 {
+			writeErr(w, 400, "max_task_tokens 不能为负（0=关闭）")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingMaxTaskTokens, strconv.Itoa(*req.MaxTaskTokens)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		log.Printf("[security] 任务 token 预算上限已更新为 %d（运行中的 run 不受影响，下一次 run 生效）", *req.MaxTaskTokens)
 	}
 	if req.LLMRecord != nil {
 		// 录制器每次调用读取该标志，切换即时生效，无需 applyLLM 重建。

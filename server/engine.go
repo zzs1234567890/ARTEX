@@ -13,6 +13,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -637,7 +638,40 @@ func (e *Engine) Broadcaster() *Broadcaster { return e.bc }
 
 // emitActivity persists one captured step AND fans it out to live subscribers,
 // from a single point so storage and the SSE stream never diverge.
+// newTaskBudget builds the run's TaskBudget: ceiling from settings
+// (max_task_tokens, default 1M, 0 = off), base = the task's cumulative
+// llm_usage spend (every earlier run/agent). Called at each runIntent /
+// planner.Plan start — a fresh budget per run means a settings change takes
+// effect on the next run with no hot-reload hook, and there is no state drift.
+func (e *Engine) newTaskBudget(t *Task) *guard.TaskBudget {
+	max := defaultMaxTaskTokens
+	if v, ok, err := e.m.pg.GetSetting(settingMaxTaskTokens); err != nil {
+		log.Printf("[security] 任务 %s token 预算上限读取失败（用默认 %d）: %v", t.ID, max, err)
+	} else if ok {
+		if n, perr := strconv.Atoi(strings.TrimSpace(v)); perr == nil {
+			max = n // 显式 0 = 关闭
+		} else {
+			log.Printf("[security] 任务 %s token 预算上限配置非法 %q（用默认 %d）: %v", t.ID, v, max, perr)
+		}
+	}
+	if max <= 0 {
+		return nil
+	}
+	base, err := e.m.pg.TokenTotalByTask(t.ID)
+	if err != nil {
+		log.Printf("[security] 任务 %s token 预算基准查询失败（本次 run 不启用预算）: %v", t.ID, err)
+		return nil
+	}
+	return guard.NewTaskBudget(int64(max), int64(base))
+}
+
 func (e *Engine) emitActivity(t *Task, r db.Activity) db.Activity {
+	// 任务 token 预算（阶段 3）：KindUsage 携带本 agent session 的【累计】用量
+	// （capture.go 的 live cumulative），按 agent key 覆盖式喂给 budget——不是
+	// 增量、不能逐条累加，否则双计。key 用 Worker 名（planner 为空串）。
+	if r.Kind == "usage" && r.InputTokens != nil && r.OutputTokens != nil && t.Guard != nil {
+		t.Guard.AddUsage(r.Worker, int64(*r.InputTokens)+int64(*r.OutputTokens))
+	}
 	id, err := e.appendActivity(t, r)
 	if err != nil {
 		// NO LONGER SILENT: dropping a record breaks command↔result pairing in the
@@ -862,6 +896,16 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		defer e.decInflight(t.ID)
 		e.stampFirstRun(t) // 首次真正规划 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
 		e.touch(t.ID)
+		// 任务 token 预算：planner 轮次同样计量（key=""，与 worker 区分）。planner
+		// 无工具拦截面（Plan 不走 PreToolUse hook），预算只计量不拦截——写进 commit
+		// message 的已知残留。
+		if tb := e.newTaskBudget(t); tb != nil {
+			t.Guard.SetBudget(tb)
+			defer func() {
+				t.Guard.ResetUsage("")
+				t.Guard.SetBudget(nil)
+			}()
+		}
 		emit := func(r db.Activity) { e.emitActivity(t, r) }
 		ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
 		if ectx.Err() != nil || e.IsDeleting(t.ID) {
@@ -983,6 +1027,17 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	hasChatMessage := message != ""
 	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
 	e.touch(t.ID)
+	// 任务 token 预算（阶段 3）：本次 run 建一个 budget（base=任务 DB 累计，覆盖
+	// 此前全部 run；live 增量由 emitActivity 的 usage 事件喂入），挂到 per-task
+	// Guard 上——耗尽后 guard 拒绝执行类工具、放行写回类，模型软收尾。run 结束
+	// 清掉（budget 生命周期 = 本次 run，下次 run 用新 base 重建，无状态漂移）。
+	if tb := e.newTaskBudget(t); tb != nil {
+		t.Guard.SetBudget(tb)
+		defer func() {
+			t.Guard.ResetUsage(name)
+			t.Guard.SetBudget(nil)
+		}()
+	}
 	emit := func(r db.Activity) { e.emitActivity(t, r) }
 	ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
 	if ectx.Err() != nil || e.IsDeleting(t.ID) {

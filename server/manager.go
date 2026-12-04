@@ -265,6 +265,13 @@ const (
 	// running tasks via the OnEgressViolation handler.
 	settingEgressDenyEnabled = "egress_deny_enabled"
 	settingEgressDenyHosts   = "egress_deny_hosts"
+	// 任务 token 预算（阶段 3）：单任务累计 input+output（cache 不计）上限。
+	// 未设置 = 默认 100 万；显式设为 0 = 关闭预算。每个 run 开始时读取并重建
+	// budget，所以改完 settings 下一次 run 即生效（无需热更钩子）。
+	settingMaxTaskTokens = "max_task_tokens"
+	// defaultMaxTaskTokens: 1M input+output tokens per task — enough for a full
+	// VDP sweep, tight enough to cut runaway loops before they burn the quota.
+	defaultMaxTaskTokens = 1_000_000
 	// settingGlobalProxy is the global egress proxy for all target traffic
 	// (http/https/socks5). Empty = direct. Distinct from web_search_proxy (which
 	// only routes the search backend) and the per-profile LLM proxy.

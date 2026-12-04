@@ -82,8 +82,19 @@ VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$
 // first, from the always-on llm_usage ledger. taskID is the task registry id.
 // Accurate even with per-agent model bindings, pool rotation/failover, and
 // interrupted runs, since every call (success or error) is metered.
-func (d *DB) TokenByModel(taskID string) ([]ModelTokenStat, error) {
-	rows, err := d.Query(`
+// TokenTotalByTask returns the task's cumulative input+output token spend
+// (cache traffic excluded) across every agent, from the llm_usage ledger.
+// Used as the base of a run's TaskBudget (guard/budget.go).
+func (d *DB) TokenTotalByTask(taskID string) (int, error) {
+	var total int
+	err := d.QueryRow(`
+SELECT COALESCE(SUM(input_tokens),0) + COALESCE(SUM(output_tokens),0)
+FROM llm_usage
+WHERE COALESCE(task_id,'') = $1`, taskID).Scan(&total)
+	return total, err
+}
+
+func (d *DB) TokenByModel(taskID string) ([]ModelTokenStat, error) {	rows, err := d.Query(`
 SELECT COALESCE(NULLIF(model,''),'(unknown)') AS model, COUNT(*) AS calls,
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
        COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
