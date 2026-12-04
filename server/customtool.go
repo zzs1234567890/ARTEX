@@ -438,6 +438,15 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
+	// 出口 deny（反蜜罐 P0 §6.5）：http 工具在服务进程内直连、不经 MITM 代理，
+	// 发请求前显式过同一份名单，命中则记账并触发全量暂停熔断。
+	if s.m != nil && s.m.traffic != nil {
+		if u, perr := url.Parse(rawURL); perr == nil && u.Hostname() != "" {
+			if s.m.traffic.EgressHostDenied(u.Hostname()) {
+				return actool.Errorf("egress deny: 目标 " + u.Hostname() + " 在平台出口 deny 名单中，请求已拦截"), nil
+			}
+		}
+	}
 	for k, v := range spec.Headers {
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}

@@ -24,6 +24,7 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/artex/mcphttp"
 	"github.com/Autumn-27/artex/report"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/llm"
@@ -258,6 +259,14 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	// 出口违规熔断（反蜜罐 P0 阶段 3）：记录代理阻断 deny 名单请求后全量暂停运行任务。
 	s.m.SetEgressViolationHandler(s.pauseAllOnEgressViolation)
+	// 进程内直连出口同样过 deny 名单（反蜜罐 P0 §6.5）：远程 MCP 客户端与自定义
+	// http 工具不经过 MITM 代理，须显式接入同一份名单，命中并计入熔断。
+	mcphttp.EgressDenyCheck = func(host string) error {
+		if s.m.traffic != nil && s.m.traffic.EgressHostDenied(host) {
+			return fmt.Errorf("egress deny: host %q is on the platform deny list", host)
+		}
+		return nil
+	}
 	return s
 }
 

@@ -76,3 +76,43 @@ func TestEgressDenyViolationThrottle(t *testing.T) {
 	e2.set(true, "x.example.com")
 	e2.violation("x.example.com")
 }
+
+func TestEgressHostDenied(t *testing.T) {
+	var tt Traffic
+	tt.deny.set(true, "evil.example.com, 10.0.0.0/8")
+
+	var fired []string
+	tt.SetEgressViolationHandler(func(host string) { fired = append(fired, host) })
+
+	// Deny-listed host → true + throttled breaker fire.
+	if !tt.EgressHostDenied("evil.example.com") {
+		t.Fatal("deny-listed host must be reported denied")
+	}
+	if !tt.EgressHostDenied("10.1.2.3") {
+		t.Fatal("CIDR-listed IP must be reported denied")
+	}
+	if len(fired) != 2 {
+		t.Fatalf("expected 2 breaker fires (two distinct hosts), got %d", len(fired))
+	}
+
+	// Repeats within the throttle window do not re-fire the breaker.
+	tt.EgressHostDenied("evil.example.com")
+	if len(fired) != 2 {
+		t.Fatalf("throttle window must suppress repeat fires, got %d", len(fired))
+	}
+
+	// Clean host → false, no breaker fire.
+	if tt.EgressHostDenied("safe.example.com") {
+		t.Fatal("clean host must not be denied")
+	}
+	if len(fired) != 2 {
+		t.Fatalf("clean host must not fire the breaker, got %d", len(fired))
+	}
+
+	// Disabled list → never denied.
+	var off Traffic
+	off.deny.set(false, "evil.example.com")
+	if off.EgressHostDenied("evil.example.com") {
+		t.Fatal("disabled deny list must deny nothing")
+	}
+}

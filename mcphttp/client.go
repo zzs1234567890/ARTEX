@@ -31,6 +31,26 @@ import (
 const protocolVersion = "2025-06-18"
 const legacySSEProtocolVersion = "2024-11-05"
 
+// EgressDenyCheck, when non-nil, is consulted before every outbound request this
+// client makes (handshake, tool calls, SSE connect, session close). It returns a
+// non-nil error for a deny-listed host. The server wires it to the traffic deny
+// list at startup so remote MCP endpoints obey the same fail-closed egress
+// policy as proxied traffic (anti-honeypot P0 §6.5).
+var EgressDenyCheck func(host string) error
+
+// checkEgress validates the host of rawURL against EgressDenyCheck. A malformed
+// URL fails closed as well — an unparseable endpoint is refused, not dialed.
+func checkEgress(rawURL string) error {
+	if EgressDenyCheck == nil {
+		return nil
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" {
+		return fmt.Errorf("mcp egress check: unparseable endpoint URL %q", rawURL)
+	}
+	return EgressDenyCheck(u.Hostname())
+}
+
 // ToolName mirrors mcp.ToolName so remote tools share the mcp__server__tool scheme.
 func ToolName(server, name string) string { return "mcp__" + server + "__" + name }
 
@@ -101,6 +121,9 @@ func New(ctx context.Context, server, url string, headers map[string]string, ins
 	if err != nil {
 		return nil, err
 	}
+	if err := checkEgress(url); err != nil {
+		return nil, err
+	}
 	hc := &http.Client{Timeout: 120 * time.Second}
 	if insecure {
 		hc.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
@@ -124,6 +147,9 @@ func New(ctx context.Context, server, url string, headers map[string]string, ins
 func NewSSE(ctx context.Context, server, sseURL string, headers map[string]string, insecure bool) (*Client, error) {
 	cleanHeaders, err := normalizeHeaders(headers)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkEgress(sseURL); err != nil {
 		return nil, err
 	}
 	hc := &http.Client{} // the SSE stream is intentionally long-lived.
@@ -153,6 +179,13 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 	reader := bufio.NewReader(resp.Body)
 	endpoint, err := readSSEEndpoint(reader, sseURL)
 	if err != nil {
+		resp.Body.Close()
+		cancel()
+		return nil, err
+	}
+	// The POST endpoint is announced by the server and may live on another host
+	// than the SSE URL — it gets its own deny check.
+	if err := checkEgress(endpoint); err != nil {
 		resp.Body.Close()
 		cancel()
 		return nil, err
@@ -374,6 +407,9 @@ func (c *Client) Close() error {
 	if sid == "" {
 		return nil
 	}
+	if err := checkEgress(c.url); err != nil {
+		return err
+	}
 	req, err := http.NewRequest(http.MethodDelete, c.url, nil)
 	if err != nil {
 		return nil
@@ -419,6 +455,9 @@ func (c *Client) notify(ctx context.Context, method string, params any) error {
 func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool) (*rpcResponse, error) {
 	if c.legacySSE {
 		return c.legacyRoundTrip(ctx, body, expectResp)
+	}
+	if err := checkEgress(c.url); err != nil {
+		return nil, err
 	}
 	data, err := json.Marshal(body)
 	if err != nil {
@@ -484,6 +523,9 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 	c.legacyMu.Lock()
 	defer c.legacyMu.Unlock()
 
+	if err := checkEgress(c.messageURL); err != nil {
+		return nil, err
+	}
 	data, err := json.Marshal(body)
 	if err != nil {
 		return nil, err

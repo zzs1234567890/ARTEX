@@ -356,6 +356,20 @@ func (t *Traffic) SetEgressViolationHandler(fn func(host string)) {
 	t.deny.mu.Unlock()
 }
 
+// EgressHostDenied reports whether host is on the active egress deny list and,
+// when it is, records a throttled violation (so the circuit-breaker handler
+// fires exactly like a proxy-level block). It exists for egress paths that run
+// inside the server process and never touch the MITM proxy — custom http tools
+// and remote MCP clients — so they obey the same fail-closed rule and trigger
+// the same pause-all breaker (anti-honeypot P0 §6.5).
+func (t *Traffic) EgressHostDenied(host string) bool {
+	if !t.deny.denied(host) {
+		return false
+	}
+	t.deny.violation(host)
+	return true
+}
+
 // ValidateProxyURL parses and checks a proxy URL (http/https/socks5, optional
 // user:pass), returning the parsed URL. Exposed so callers can validate a global
 // proxy before persisting it even when the traffic proxy itself is disabled.
