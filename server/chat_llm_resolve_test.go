@@ -21,8 +21,16 @@ func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
 	s := New(context.Background(), m, td, td, td)
 
 	// Start from a clean profile table; other tests in the shared DB may have left rows.
+	// SAFETY: the baseline this test needs is an EMPTY profile table, but wiping
+	// rows we do not own destroys operator configuration when tests run against
+	// the shared/production DSN (this once deleted the live "agnes" profile,
+	// 2026-12-05). Skip whenever a non-test profile is present.
 	existing, _ := m.pg.ListProfiles()
+	testOwned := map[string]bool{"p1": true, "conv-pick": true}
 	for _, p := range existing {
+		if !testOwned[p.Name] {
+			t.Skipf("shared DB holds non-test LLM profile %q; skipping to avoid wiping operator config", p.Name)
+		}
 		if p.IsDefault {
 			// The active profile cannot be deleted directly; clear the flag first.
 			_, _ = m.pg.Exec(`UPDATE llm_profiles SET is_default=false WHERE id=$1`, p.ID)
