@@ -25,8 +25,9 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxTaskMetadataRequestSize)
 	var request struct {
-		Name   *string `json:"name"`
-		Pinned *bool   `json:"pinned"`
+		Name          *string `json:"name"`
+		Pinned        *bool   `json:"pinned"`
+		MaxTaskTokens *int64  `json:"max_task_tokens"` // nil=不改;0=清除(跟随全局);>0=本任务专属上限
 	}
 	if err := decode(r, &request); err != nil {
 		var tooLarge *http.MaxBytesError
@@ -37,8 +38,12 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if request.Name == nil && request.Pinned == nil {
-		writeErr(w, http.StatusBadRequest, "至少需要提供 name 或 pinned")
+	if request.Name == nil && request.Pinned == nil && request.MaxTaskTokens == nil {
+		writeErr(w, http.StatusBadRequest, "至少需要提供 name、pinned 或 max_task_tokens 之一")
+		return
+	}
+	if request.MaxTaskTokens != nil && *request.MaxTaskTokens < 0 {
+		writeErr(w, http.StatusBadRequest, "max_task_tokens 不能为负（0=跟随全局）")
 		return
 	}
 	if request.Name != nil {
@@ -53,7 +58,7 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		}
 		request.Name = &name
 	}
-	task, err := s.m.UpdateTaskMetadata(taskID, db.TaskPatch{Name: request.Name, Pinned: request.Pinned})
+	task, err := s.m.UpdateTaskMetadata(taskID, db.TaskPatch{Name: request.Name, Pinned: request.Pinned, MaxTaskTokens: request.MaxTaskTokens})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

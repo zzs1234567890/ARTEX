@@ -638,12 +638,17 @@ func (e *Engine) Broadcaster() *Broadcaster { return e.bc }
 
 // emitActivity persists one captured step AND fans it out to live subscribers,
 // from a single point so storage and the SSE stream never diverge.
-// newTaskBudget builds the run's TaskBudget: ceiling from settings
-// (max_task_tokens, default 1M, 0 = off), base = the task's cumulative
+// newTaskBudget builds the run's TaskBudget: ceiling = the task's own
+// max_task_tokens when >0 (per-task override), otherwise the global settings
+// key max_task_tokens (default 1M, 0 = off); base = the task's cumulative
 // llm_usage spend (every earlier run/agent). Called at each runIntent /
 // planner.Plan start — a fresh budget per run means a settings change takes
 // effect on the next run with no hot-reload hook, and there is no state drift.
 func (e *Engine) newTaskBudget(t *Task) *guard.TaskBudget {
+	// 任务级覆盖优先：tasks.max_task_tokens >0 时直接采用，不读全局。
+	if t.MaxTaskTokens > 0 {
+		return e.taskBudgetWithCeiling(t, t.MaxTaskTokens)
+	}
 	max := defaultMaxTaskTokens
 	if v, ok, err := e.m.pg.GetSetting(settingMaxTaskTokens); err != nil {
 		log.Printf("[security] 任务 %s token 预算上限读取失败（用默认 %d）: %v", t.ID, max, err)
@@ -657,12 +662,17 @@ func (e *Engine) newTaskBudget(t *Task) *guard.TaskBudget {
 	if max <= 0 {
 		return nil
 	}
+	return e.taskBudgetWithCeiling(t, int64(max))
+}
+
+// taskBudgetWithCeiling 以给定上限构造本轮预算；base 查询失败时不启用（放行）。
+func (e *Engine) taskBudgetWithCeiling(t *Task, max int64) *guard.TaskBudget {
 	base, err := e.m.pg.TokenTotalByTask(t.ID)
 	if err != nil {
 		log.Printf("[security] 任务 %s token 预算基准查询失败（本次 run 不启用预算）: %v", t.ID, err)
 		return nil
 	}
-	return guard.NewTaskBudget(int64(max), int64(base))
+	return guard.NewTaskBudget(max, int64(base))
 }
 
 func (e *Engine) emitActivity(t *Task, r db.Activity) db.Activity {

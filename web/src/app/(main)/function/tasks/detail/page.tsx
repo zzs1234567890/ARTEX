@@ -5,7 +5,7 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon } from "lucide-react";
+import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, CoinsIcon, PauseIcon, PlayIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
@@ -202,6 +202,84 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
   );
 }
 
+function TaskBudgetControl({ task, onUpdated }: { task: Task; onUpdated: () => void }) {
+  const [open, setOpen] = React.useState(false);
+  const [value, setValue] = React.useState<string>("");
+  const [saving, setSaving] = React.useState(false);
+  const popoverContentRef = React.useRef<HTMLDivElement>(null);
+
+  const current = task.max_task_tokens ?? 0;
+  const currentLabel =
+    current > 0
+      ? `${(current / 10000).toLocaleString()} 万` + (current < 10000 ? `${current}` : "")
+      : "跟随全局";
+  const title = current > 0 && current < 10000 ? `${current}` : currentLabel;
+
+  const handleOpenChange = (next: boolean) => {
+    setOpen(next);
+    if (next) setValue(current > 0 ? String(current) : "");
+  };
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      const trimmed = value.trim();
+      const next = trimmed === "" ? 0 : Number(trimmed);
+      if (!Number.isInteger(next) || next < 0) {
+        toast.error("预算须为非负整数（0=跟随全局）");
+        return;
+      }
+      await api.updateTask(task.id, { max_task_tokens: next });
+      toast.success(next > 0 ? `任务预算已设为 ${next.toLocaleString()} tokens` : "已清除任务预算，恢复跟随全局");
+      setOpen(false);
+      onUpdated();
+    } catch (error) {
+      toast.error("更新失败：" + (error as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Popover open={open} onOpenChange={handleOpenChange}>
+      <PopoverTrigger asChild>
+        <Button size="sm" variant="outline" aria-label="查看或设置任务 token 预算" title={`单任务 token 预算：${title}`}>
+          <CoinsIcon data-icon="inline-start" />
+          <span className="hidden max-w-36 truncate lg:inline">{title}</span>
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent ref={popoverContentRef} align="start" className="w-[min(24rem,calc(100vw-2rem))] gap-4 p-4">
+        <PopoverHeader>
+          <PopoverTitle>任务 token 预算</PopoverTitle>
+          <PopoverDescription>
+            本任务累计 input+output（cache 不计）上限；留空或 0 = 跟随全局设置。改动从下一次运行开始生效。
+          </PopoverDescription>
+        </PopoverHeader>
+        <input
+          id="task-max-tokens"
+          type="number"
+          min={0}
+          step={1}
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          placeholder="0 = 跟随全局"
+          disabled={saving}
+          className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition-colors placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+        />
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="outline" size="sm" onClick={() => setOpen(false)}>
+            关闭
+          </Button>
+          <Button type="button" size="sm" onClick={save} disabled={saving}>
+            {saving && <Spinner data-icon="inline-start" />}
+            保存
+          </Button>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 function TaskDetailInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -366,6 +444,7 @@ function TaskDetailInner() {
           </code>
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
+          <TaskBudgetControl task={task} onUpdated={load} />
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
           {canArchive ? (
             <AlertDialog>

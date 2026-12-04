@@ -85,6 +85,9 @@ func TestResolveChatAgentHonoursConversationProfile(t *testing.T) {
 	s.chatAgent = nil
 	s.cfgMu.Unlock()
 
+	// Drop leftovers of this test-owned name from a previously killed run before
+	// inserting — SaveProfile would otherwise hit the name unique constraint.
+	_, _ = m.pg.Exec(`DELETE FROM llm_profiles WHERE name='conv-pick'`)
 	id, err := m.pg.SaveProfile(&db.LLMProfile{Name: "conv-pick", Format: "anthropic", Model: "claude-x", APIKey: "sk-test"})
 	if err != nil {
 		t.Fatal(err)
