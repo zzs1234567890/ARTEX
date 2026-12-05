@@ -2,6 +2,7 @@ package server
 
 import (
 	"log"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -203,4 +204,40 @@ func (s *Server) gateHosts(hosts []string, toolName string) (bool, string) {
 // Used by the script tool — the primary reverse-shell egress path.
 func (s *Server) gateCode(code, toolName string) (bool, string) {
 	return s.gateHosts(egressallow.ExtractHosts(code), toolName)
+}
+
+// getEgressViolations aggregates v9-A gate hits from intercept_pending for the
+// observe-mode false-positive baseline (§35.2): rows written by the gate carry
+// tool_name='v9_egress_gate' and tool_input={"host":...,"mode":...}. Grouped
+// per host+mode, newest first, capped at 200 groups.
+func (s *Server) getEgressViolations(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	rows, err := pg.Query(`SELECT COALESCE(tool_input->>'host',''), COALESCE(tool_input->>'mode',''),
+		count(*), max(created_at) FROM intercept_pending WHERE tool_name='v9_egress_gate'
+		GROUP BY 1, 2 ORDER BY 4 DESC LIMIT 200`)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	defer rows.Close()
+	type v struct {
+		Host   string `json:"host"`
+		Mode   string `json:"mode"`
+		Count  int64  `json:"count"`
+		LastAt string `json:"last_at"`
+	}
+	out := []v{}
+	for rows.Next() {
+		var x v
+		var last time.Time
+		if err := rows.Scan(&x.Host, &x.Mode, &x.Count, &last); err != nil {
+			continue
+		}
+		x.LastAt = last.UTC().Format(time.RFC3339)
+		out = append(out, x)
+	}
+	writeJSON(w, 200, map[string]any{"violations": out, "total": len(out)})
 }

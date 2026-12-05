@@ -952,6 +952,8 @@ export interface Settings {
   // ---- 出口 deny 名单（反蜜罐）：记录代理层拦截匹配目标，违规自动暂停运行任务 ----
   egress_deny_enabled?: boolean; // 默认关=仅记录可观测；开启后名单内目标本地 403
   egress_deny_hosts?: string; // 逗号/空白分隔的 host、".后缀" 或 CIDR
+  egress_allow_mode?: string; // v9-A 出站 allowlist 闸口：off/observe/enforce（默认 off）
+  egress_allow_hosts?: string; // 工具源白名单（逗号/空白分隔），与资产 host 并集生效
   // ---- 任务 token 预算（反蜜罐）：单任务累计 input+output 上限（cache 不计） ----
   max_task_tokens?: number; // 默认 100 万；0=关闭。每 run 开始读取，下一次 run 生效
 }

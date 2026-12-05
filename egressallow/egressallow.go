@@ -13,7 +13,7 @@
 // Modes (off -> observe -> enforce, §35.1 principle 3):
 //   - off      : allow everything (default — zero impact on existing pentests)
 //   - observe  : report violations (decision=deny) but the caller must NOT block;
-//                 intended to collect a false-positive baseline first.
+//     intended to collect a false-positive baseline first.
 //   - enforce  : caller blocks the tool call and fires the circuit breaker.
 //
 // The Policy object is immutable after construction; settings changes rebuild it.
@@ -22,6 +22,7 @@ package egressallow
 import (
 	"net/netip"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -193,6 +194,12 @@ var (
 	reIP      = mustRegexp(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 	reHost    = mustRegexp(`\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|net|org|io|cn|ru|xyz|top|onion|me|co|info|biz|dev|xyz)\b`)
 	reConnect = mustRegexp(`(?i)\b(?:connect|urlopen|requests?\.(?:get|post))[\s('"\x60]*([a-z0-9](?:[a-z0-9._-]*[a-z0-9])?)`)
+
+	// reNumCtx catches integer-encoded IPv4 literals (decimal 8-10 digits or
+	// 0x+8-hex) ONLY inside a network-call context. Bare numbers elsewhere in
+	// a script (timestamps, counters) are NOT extracted — that would flood
+	// observe mode with false positives.
+	reNumCtx = mustRegexp(`(?i)\b(?:connect|urlopen|gethostby(?:name|addr)|inet_addr|requests?\.(?:get|post))[\s('"\x60]*((?:0[xX][0-9a-fA-F]{8})|[0-9]{8,10})\b`)
 )
 
 // ExtractHosts pulls candidate outbound hosts out of arbitrary script text.
@@ -202,9 +209,16 @@ func ExtractHosts(code string) []string {
 	out := map[string]struct{}{}
 	add := func(s string) {
 		s = normalizeHost(s)
-		if s != "" {
-			out[s] = struct{}{}
+		if s == "" {
+			return
 		}
+		// Integer-encoded IPv4 ("http://172097812/", connect(("0x0A420114")):
+		// decode to dotted quad so the allowlist check sees the real address
+		// instead of a token that trivially misses every entry (§35.2 bypass).
+		if ip := normalizeEncodedIP(s); ip != "" {
+			s = ip
+		}
+		out[s] = struct{}{}
 	}
 	for _, m := range reURL.FindAllStringSubmatch(code, -1) {
 		if len(m) > 1 {
@@ -222,9 +236,49 @@ func ExtractHosts(code string) []string {
 			add(m[1])
 		}
 	}
+	for _, m := range reNumCtx.FindAllStringSubmatch(code, -1) {
+		if len(m) > 1 {
+			add(m[1])
+		}
+	}
 	list := make([]string, 0, len(out))
 	for h := range out {
 		list = append(list, h)
 	}
 	return list
+}
+
+// normalizeEncodedIP decodes integer-encoded IPv4 literals to dotted-quad form:
+//   - decimal, 8-10 digits, value in [2^24, 2^32) (e.g. 172097812 = 10.66.1.20)
+//   - hex, exactly 0x + 8 hex digits (e.g. 0x0A420114 = 10.66.1.20)
+//
+// Anything else (timestamps, counters, short numbers) returns "" so it is left
+// untouched. Values below 2^24 are rejected on purpose: ports, PIDs and small
+// counters would decode to 0.x/1.x garbage and pollute the audit trail.
+func normalizeEncodedIP(s string) string {
+	if len(s) == 10 && (s[:2] == "0x" || s[:2] == "0X") {
+		v, err := strconv.ParseUint(s[2:], 16, 32)
+		if err != nil {
+			return ""
+		}
+		return ipv4FromUint32(uint32(v))
+	}
+	if len(s) < 8 || len(s) > 10 {
+		return ""
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return ""
+		}
+	}
+	v, err := strconv.ParseUint(s, 10, 64)
+	if err != nil || v < 1<<24 || v >= 1<<32 {
+		return ""
+	}
+	return ipv4FromUint32(uint32(v))
+}
+
+func ipv4FromUint32(v uint32) string {
+	return strconv.Itoa(int(v>>24)&0xff) + "." + strconv.Itoa(int(v>>16)&0xff) + "." +
+		strconv.Itoa(int(v>>8)&0xff) + "." + strconv.Itoa(int(v)&0xff)
 }

@@ -89,8 +89,8 @@ type Server struct {
 
 	// canaryMu/canaries 是 v7 外泄哨兵的任务级标记值缓存（taskID → 2 个 canary）。
 	// 惰性生成（worker 首次组装 system prompt 时），同时注册进 MITM 层扫描表。
-	canaryMu   sync.Mutex
-	canaries   map[string][]string
+	canaryMu sync.Mutex
+	canaries map[string][]string
 
 	// triggerQ buffers P3 trigger fires PER AGENT. A per-agent "pump" launches runs up
 	// to a concurrency limit derived from the agent's策略: serial → limit 1 (+ optional
@@ -168,8 +168,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
-		loginLimiter:   newLoginLimiter(),
-		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
+		loginLimiter: newLoginLimiter(),
+		taskAgents:   map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
 	s.initSideQuestions()
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
@@ -306,6 +306,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.ensureSetupToken(keyDir)
 	return s
 }
+
 // Restored deadline and worker loops must inherit the same context as new tasks,
 // including the side-question checkpoint publisher installed during startup.
 func (s *Server) restoreTaskRuntimes() {
@@ -971,6 +972,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/intercept/pending/{id}", s.interceptGetOne)
 	mux.HandleFunc("POST /api/intercept/pending/{id}/decide", s.interceptDecide)
 	mux.HandleFunc("GET /api/intercept/history", s.interceptHistory)
+	// v9-A 出站 allowlist 违规汇总（observe 误报基线收集，§35.2）
+	mux.HandleFunc("GET /api/egress/violations", s.getEgressViolations)
 	mux.HandleFunc("GET /api/intercept/history/{id}", s.interceptDetail)
 	mux.HandleFunc("GET /api/intercept/history/{id}/execution", s.interceptExecution)
 	mux.HandleFunc("GET /api/intercept/task/{taskID}", s.interceptListTaskItems)
@@ -1562,7 +1565,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
 		CoverageEnabled: req.CoverageEnabled, MaxTaskTokens: req.MaxTaskTokens,
-		InterceptRules:  interceptRules,
+		InterceptRules: interceptRules,
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -3472,7 +3475,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// 任务 token 预算（反蜜罐 P0 阶段 3）。0=关闭；>0=单任务累计 input+output
 		// 上限。每次 run 开始读取，下一次 run 生效（无需热更钩子）。
 		MaxTaskTokens *int `json:"max_task_tokens"`
-		Workers          *int    `json:"workers"`            // 并发工作 agent 数(>0)；对之后启动的任务生效
+		Workers       *int `json:"workers"` // 并发工作 agent 数(>0)；对之后启动的任务生效
 		// 任务并发上限:同时「运行中」的任务数上限。关闭=不限;开启后新建任务超限则排队,有空位自动启动。
 		ConcurrencyEnabled *bool `json:"task_concurrency_enabled"`
 		ConcurrencyLimit   *int  `json:"task_concurrency_limit"`

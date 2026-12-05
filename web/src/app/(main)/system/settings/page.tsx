@@ -49,6 +49,11 @@ export default function SystemSettingsPage() {
   const [egressDenyEnabled, setEgressDenyEnabled] = React.useState(false);
   const [egressDenyHosts, setEgressDenyHosts] = React.useState("");
   const [savingEgress, setSavingEgress] = React.useState(false);
+  // v9-A 出站 allowlist 闸口(反蜜罐 §35):off=全放行;observe=只告警不拦;enforce=拒绝+熔断。
+  // 白名单 = 工具源 ∪ 资产 host(自动) ∪ 本地,这里只维护工具源部分。
+  const [egressAllowMode, setEgressAllowMode] = React.useState("off");
+  const [egressAllowHosts, setEgressAllowHosts] = React.useState("");
+  const [savingEgressAllow, setSavingEgressAllow] = React.useState(false);
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
 
@@ -68,6 +73,8 @@ export default function SystemSettingsPage() {
     setNoaCompaction(!!s.noa_compaction);
     setEgressDenyEnabled(!!s.egress_deny_enabled);
     setEgressDenyHosts(s.egress_deny_hosts ?? "");
+    setEgressAllowMode(s.egress_allow_mode ?? "off");
+    setEgressAllowHosts(s.egress_allow_hosts ?? "");
   }, []);
 
   const saveWorkers = () => {
@@ -200,6 +207,39 @@ export default function SystemSettingsPage() {
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
       .finally(() => setSavingEgress(false));
+  };
+
+  // v9-A allowlist 模式切换:即时生效。enforce 前必须先跑 observe 收误报基线(§35.1)。
+  const changeEgressAllowMode = (v: string) => {
+    setEgressAllowMode(v); // optimistic
+    api
+      .setSettings({ egress_allow_mode: v })
+      .then((s) => {
+        apply(s);
+        toast.success(
+          v === "enforce"
+            ? "出站 allowlist 已进入 enforce：名单外出站直接拒绝并熔断全部任务"
+            : v === "observe"
+              ? "出站 allowlist 已进入 observe：名单外出站只写审计告警，不拦截"
+              : "出站 allowlist 已关闭：全部放行",
+        );
+      })
+      .catch((e) => {
+        setEgressAllowMode("off"); // revert on failure
+        toast.error(`保存失败：${(e as Error).message}`);
+      });
+  };
+
+  const saveEgressAllowHosts = () => {
+    setSavingEgressAllow(true);
+    api
+      .setSettings({ egress_allow_hosts: egressAllowHosts.trim() })
+      .then((s) => {
+        apply(s);
+        toast.success("已保存工具源白名单（即时生效，无需重启）");
+      })
+      .catch((e) => toast.error("保存失败：" + (e as Error).message))
+      .finally(() => setSavingEgressAllow(false));
   };
 
   // Persist a web-search patch (enable and/or backend). Optimistic with refetch.
@@ -452,6 +492,67 @@ export default function SystemSettingsPage() {
                     : "名单为空"}
                 </p>
                 <Button type="button" onClick={saveEgressHosts} disabled={!loaded || savingEgress}>
+                  保存名单
+                </Button>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <RadioTowerIcon className="size-4" />
+              出站 allowlist 闸口（v9-A）
+            </CardTitle>
+            <CardDescription>
+              反向 shell 回传封堵：脚本工具 / HTTP 工具 / 远程 MCP 发起的出站目标必须命中白名单（任务资产 host
+              自动并入，无需手工维护），否则按模式处置——
+              <b>observe</b> 只写审计告警（先跑一周收误报基线）、<b>enforce</b> 直接拒绝并熔断全部任务。
+              <br />
+              名单外违规可在 <code>GET /api/egress/violations</code> 汇总查看；审计落审批记录，<code>source=baseline</code>。
+              <b>注意</b>：本闸口只覆盖经工具调度层的出站，挡不住二进制 payload 硬编码 C2 与 DNS 隧道（roadmap v9-B/C）。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="egress-allow-mode" className="text-sm font-normal text-muted-foreground">
+                {egressAllowMode === "enforce"
+                  ? "enforce · 名单外出站直接拒绝，触发熔断"
+                  : egressAllowMode === "observe"
+                    ? "observe · 名单外只告警不拦截（收基线阶段）"
+                    : "off · 全部放行（默认，不影响存量渗透）"}
+              </Label>
+              <Select value={egressAllowMode} onValueChange={changeEgressAllowMode} disabled={!loaded || savingEgressAllow}>
+                <SelectTrigger id="egress-allow-mode" className="w-32">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="off">off</SelectItem>
+                  <SelectItem value="observe">observe</SelectItem>
+                  <SelectItem value="enforce">enforce</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="flex flex-col gap-2">
+              <Label htmlFor="egress-allow-hosts" className="text-sm font-normal text-muted-foreground">
+                工具源白名单
+              </Label>
+              <Textarea
+                id="egress-allow-hosts"
+                className="min-h-20 font-mono text-xs"
+                placeholder={"例：\npypi.org\nregistry.npmjs.org\ngithub.com"}
+                value={egressAllowHosts}
+                disabled={!loaded || savingEgressAllow}
+                onChange={(e) => setEgressAllowHosts(e.target.value)}
+              />
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-muted-foreground text-xs">
+                  {egressAllowHosts.trim()
+                    ? `已配置 ${egressAllowHosts.trim().split(/[\s,]+/).filter(Boolean).length} 条（资产 host 另自动并入）`
+                    : "仅资产 host + 本地地址放行"}
+                </p>
+                <Button type="button" onClick={saveEgressAllowHosts} disabled={!loaded || savingEgressAllow}>
                   保存名单
                 </Button>
               </div>
