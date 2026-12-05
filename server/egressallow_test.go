@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"os"
 	"testing"
 
@@ -130,5 +131,44 @@ func TestV9AllowTaskScopedAllowlist(t *testing.T) {
 	}
 	if d := st.checkTask(taskB, "not-yet-registered.example.net"); !d.Allowed {
 		t.Fatalf("late-registered task asset must be allowed via live fallback, got %+v", d)
+	}
+}
+
+// TestV9EnforceKillRouting covers the §36.3 precise-kill routing decision:
+// attributed enforce hits route to kill-task, unattributable ones keep the
+// global pause-all circuit breaker. Pure function — no PG needed.
+func TestV9EnforceKillRouting(t *testing.T) {
+	if got := egressKillRoute(0); got != "pause-all" {
+		t.Fatalf("taskID=0 must route to pause-all, got %q", got)
+	}
+	if got := egressKillRoute(-1); got != "pause-all" {
+		t.Fatalf("negative taskID must route to pause-all, got %q", got)
+	}
+	if got := egressKillRoute(42); got != "kill-task" {
+		t.Fatalf("attributed taskID must route to kill-task, got %q", got)
+	}
+}
+
+// TestV9AuditCarriesKillRoute verifies the gate's audit payload carries the
+// task attribution + kill route so the violations API can show exactly which
+// task died (or would die) per hit. Pure function — no DB writes, so the v8-H
+// hash chain over intercept_pending is never polluted by test rows.
+func TestV9AuditCarriesKillRoute(t *testing.T) {
+	// Attributed hit: task_id present, routes to kill-task.
+	got := string(egressAuditInput("c2.attacker.net", egressallow.ModeEnforce, 42))
+	want := `{"host":"c2.attacker.net","mode":"enforce","task_id":"42","kill_route":"kill-task"}`
+	if got != want {
+		t.Fatalf("attributed audit input:\n got %s\nwant %s", got, want)
+	}
+	// Unattributed hit: no task_id field, routes to pause-all.
+	got = string(egressAuditInput("c2.attacker.net", egressallow.ModeObserve, 0))
+	want = `{"host":"c2.attacker.net","mode":"observe","kill_route":"pause-all"}`
+	if got != want {
+		t.Fatalf("unattributed audit input:\n got %s\nwant %s", got, want)
+	}
+	// Payload must stay valid JSON.
+	var v map[string]any
+	if err := json.Unmarshal([]byte(got), &v); err != nil {
+		t.Fatalf("audit input is not valid JSON: %v", err)
 	}
 }

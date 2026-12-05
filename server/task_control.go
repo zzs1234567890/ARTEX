@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/agent"
@@ -13,6 +14,43 @@ import (
 )
 
 const maxBatchControlIDs = 100
+
+// egressKillRoute reports the §36.3 routing decision for an enforce-mode gate
+// hit: attributed hits (taskID > 0) kill ONLY the offending task; hits without
+// attribution (chat / MCP / system paths via the global policy) cannot name a
+// worker, so they keep the v9-A global circuit breaker as the safe default.
+func egressKillRoute(taskID int64) string {
+	if taskID > 0 {
+		return "kill-task"
+	}
+	return "pause-all"
+}
+
+// killTaskOnEgressViolation is the precise-kill path (§36.3): pause exactly the
+// offending task with the AbortEgressViolation cause. Engine.Pause cancels the
+// in-flight planner/worker execution, so the reverse-shell egress attempt dies
+// with its task; sibling tasks keep running. taskID <= 0 falls back to
+// pauseAllOnEgressViolation (unattributable caller → blast radius is unknown).
+func (s *Server) killTaskOnEgressViolation(taskID int64, host string) {
+	if taskID <= 0 {
+		s.pauseAllOnEgressViolation(host)
+		return
+	}
+	id := strconv.FormatInt(taskID, 10)
+	t, ok := s.m.Task(id)
+	if !ok {
+		log.Printf("[security] 出口违规：任务 #%s 已不在运行表，精确终止跳过（host %s）", id, host)
+		return
+	}
+	lifecycle := t.lifecycleSnapshot()
+	if isTerminalStatus(lifecycle.Status) || lifecycle.Paused {
+		return
+	}
+	log.Printf("[security] 出口违规：精确终止任务 #%s（host %s 不在 allowlist，enforce）", id, host)
+	if _, err := s.applyTaskControlWithCause(t, "pause", agent.AbortEgressViolation); err != nil {
+		log.Printf("[security] 出口违规精确终止任务 #%s 失败: %v", id, err)
+	}
+}
 
 // pauseAllOnEgressViolation is the stage-3 egress circuit breaker: the traffic
 // proxy blocked a request to a deny-listed host and fired the violation event.

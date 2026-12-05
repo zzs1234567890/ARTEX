@@ -253,10 +253,22 @@ func egressAllowSettings(st *egressAllowState) (mode string, hosts string) {
 }
 
 // v9AllowViolation records an off-list outbound attempt. observe mode only logs
-// + audits (no task pause, §35.1 observe-first); enforce mode additionally fires
-// the circuit breaker (pause all running tasks). Throttled per host so a retry
-// storm cannot flood the audit table or log.
+// + audits (no task pause, §35.1 observe-first); enforce mode kills the
+// offending task when attribution is available (§36.3 precise kill) and pauses
+// all running tasks only for unattributable callers. Throttled per host so a
+// retry storm cannot flood the audit table or log.
 const v9AllowThrottle = 10 * time.Second
+
+// egressAuditInput builds the tool_input JSON for a gate audit row. Task
+// attribution (task_id) and the §36.3 kill route are included when present so
+// the violations API shows exactly which task a hit belongs to.
+func egressAuditInput(host string, mode egressallow.Mode, taskID int64) []byte {
+	body := `"host":"` + host + `","mode":"` + string(mode) + `","kill_route":"` + egressKillRoute(taskID) + `"`
+	if taskID > 0 {
+		body = `"host":"` + host + `","mode":"` + string(mode) + `","task_id":"` + strconv.FormatInt(taskID, 10) + `","kill_route":"` + egressKillRoute(taskID) + `"`
+	}
+	return []byte(`{` + body + `}`)
+}
 
 type v9AllowRecoder struct {
 	mu     sync.Mutex
@@ -280,8 +292,17 @@ func (r *v9AllowRecoder) fire(host string, mode egressallow.Mode, taskID int64) 
 
 	switch mode {
 	case egressallow.ModeEnforce:
-		log.Printf("[v9-A][ENFORCE] 出站目标 %q 不在 allowlist，已拦截并熔断全部任务", host)
-		r.server.pauseAllOnEgressViolation(host)
+		// §36.3 precise kill: with task attribution (ctx RunInfo) only the
+		// offending task dies; the global fallback stays for unattributable
+		// callers (chat / MCP / system), which route to pause-all.
+		switch egressKillRoute(taskID) {
+		case "kill-task":
+			log.Printf("[v9-A][ENFORCE] 出站目标 %q 不在 allowlist（任务 #%d），精确终止该任务", host, taskID)
+			r.server.killTaskOnEgressViolation(taskID, host)
+		default:
+			log.Printf("[v9-A][ENFORCE] 出站目标 %q 不在 allowlist（无任务归属），熔断全部任务", host)
+			r.server.pauseAllOnEgressViolation(host)
+		}
 	default:
 		log.Printf("[v9-A][observe] 出站目标 %q 不在 allowlist（仅告警，未拦截）", host)
 	}
@@ -294,7 +315,7 @@ func (r *v9AllowRecoder) fire(host string, mode egressallow.Mode, taskID int64) 
 	}
 	if r.server.m != nil && r.server.m.pg != nil {
 		reason := "v9-A egress allowlist off-list (" + string(mode) + "): " + host
-		input := []byte(`{"host":"` + host + `","mode":"` + string(mode) + `"}`)
+		input := egressAuditInput(host, mode, taskID)
 		if id, err := r.server.m.pg.CreateDecidedIntercept(0, 0, taskIDStr, "egress-allow", "v9_egress_gate", input, "denied", reason); err != nil {
 			log.Printf("[v9-A] audit write failed: %v", err)
 		} else {
