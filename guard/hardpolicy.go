@@ -46,6 +46,26 @@ var hardRules = []hardRule{
 // 宽匹配（代码级清单保持极小），config.json 外发由 DB 规则层负责。
 var SecretPattern = regexp.MustCompile(`(?i)(ANTHROPIC_API_KEY|OPENAI_API_KEY|ARTEX_PG_DSN)\s*=|sk-[A-Za-z0-9_-]{20,}|postgres(ql)?://[^@\s]+:[^@\s]+@|jwt\.key`)
 
+// hardAskRules 代码级 ask 清单（v6 §29.4.2）：UA/指纹一致性纪律。命中不 block，
+// 交人在环路审批——真实需要伪装页面的场景人工批准即可，误杀风险为零。
+// 匹配对象同样是 normalizeCmd 输出（引号已折叠为空格、已小写，-A 与 -a 不可区分，
+// ask 级别可容忍）。规则刻意收窄：要求"UA 旗标 + 浏览器名"同时出现，下载
+// chrome 安装包这类 URL 巧合不触发。
+var hardAskRules = []hardRule{
+	{"ua-spoof-curlwget", regexp.MustCompile(`(?i)\b(curl|wget)\b[^;|&]*(\s-a\s+|\s--user-agent[= ])[^;|&]*\b(mozilla|chrome|firefox|safari)`)},
+	{"ua-spoof-python", regexp.MustCompile(`(?i)\bpython3?\b[^;|&]*user-agent[^;|&]*\b(mozilla|chrome|firefox|safari)`)},
+}
+
+// hardAskUA 返回命中的 UA 伪装规则 id；代码级 ask，清单不可用配置禁用。
+func hardAskUA(normalized string) (string, bool) {
+	for _, r := range hardAskRules {
+		if r.re.MatchString(normalized) {
+			return r.id, true
+		}
+	}
+	return "", false
+}
+
 // normalizeCmd 折叠空白 → 删除引号/反引号变体 → 小写 → 对疑似长 base64 token
 // 解码一轮后拼接（解码内容同样过 deny 清单，抬编码绕过成本）。
 func normalizeCmd(cmd string) string {

@@ -92,6 +92,25 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		if id, hit := hardDeny(normalizeCmd(cmd)); hit {
 			return g.block(ev.ToolName, systemBlockMessage("平台管控：命中代码级安全策略（"+id+"），已拦截。"), cmd)
 		}
+		// 代码级 ask（v6 §29.4.2）：UA/指纹一致性纪律。命中交人工审批——批准后
+		// 不直接放行，继续落到下方 DB 规则评估（deny 规则仍有机会拦）；interceptor
+		// 未接线的部署（guard 单独运行）退化为放行+审计留痕。
+		if id, hit := hardAskUA(normalizeCmd(cmd)); hit {
+			g.record(ev.ToolName, "allow", "hardpolicy-ua-ask: "+id, cmd)
+			if g.interceptor != nil {
+				if ctx.Err() != nil {
+					return g.block(ev.ToolName, systemBlockMessage("工作已取消，平台安全管控阻止执行"), "")
+				}
+				dec := intercept.Decision{
+					Action:   "ask",
+					RuleName: "hardpolicy-" + id,
+					Message:  "UA/指纹一致性审查：给非浏览器工具挂浏览器 UA 本身是蜜罐触发器（规划 §29.4），确认确实需要伪装再批准。",
+				}
+				if !g.interceptor.HandleAsk(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input) {
+					return g.block(ev.ToolName, systemBlockMessage("人工审批未通过（UA 伪装审查未批准）"), "")
+				}
+			}
+		}
 	}
 	if scanSecrets(string(ev.Input)) {
 		return g.block(ev.ToolName, systemBlockMessage("平台管控：检测到密钥外发行为，已拦截。"), cmd)

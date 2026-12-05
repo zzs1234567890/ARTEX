@@ -178,3 +178,38 @@ func TestPreToolUseHardPolicyFloor(t *testing.T) {
 		t.Error("audit should contain a block entry for the hardpolicy hit")
 	}
 }
+
+// ---- §29.4.2 UA 伪装代码级 ask ----
+
+func TestHardAskUA(t *testing.T) {
+	cases := []struct {
+		cmd  string
+		want string // "" = 不命中
+	}{
+		{"curl -A \"Mozilla/5.0 (Windows NT 10.0) Chrome/120\" http://t", "ua-spoof-curlwget"},
+		{"wget --user-agent=\"Mozilla/5.0 Firefox\" http://t", "ua-spoof-curlwget"},
+		{"curl -a Mozilla/5.0 http://t", "ua-spoof-curlwget"},          // normalize 折叠引号后小写
+		{"python -c \"headers={'User-Agent':'Mozilla/5.0'}\"", "ua-spoof-python"},
+		{"curl -s http://t/api", ""},                                    // 诚实 UA 放行
+		{"curl -s http://t/chrome-installer.exe -o /tmp/c", ""},         // URL 巧合不触发
+		{"wget http://t", ""},
+		{"python -c \"print(1)\"", ""},
+	}
+	for _, c := range cases {
+		if id, hit := hardAskUA(normalizeCmd(c.cmd)); hit != (c.want != "") || (hit && id != c.want) {
+			t.Errorf("hardAskUA(%q) = (%q,%v), want %q", c.cmd, id, hit, c.want)
+		}
+	}
+}
+
+func TestHardAskDoesNotDeny(t *testing.T) {
+	// ask 清单与 deny 清单互不重叠：UA 伪装命中绝不产生 hardDeny block。
+	for _, cmd := range []string{
+		"curl -A \"Mozilla/5.0 Chrome\" http://t",
+		"python -c \"ua='Mozilla/5.0'\"",
+	} {
+		if _, hit := hardDeny(normalizeCmd(cmd)); hit {
+			t.Errorf("UA ask cmd %q must never hardDeny", cmd)
+		}
+	}
+}
