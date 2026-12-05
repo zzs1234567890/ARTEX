@@ -247,3 +247,12 @@ d0ac27c9f1ff3c840d7ddc0e126be2bdfbe001693ae9d340cbf3c47a5900cc69
 - **脚本 DNS 隧道签名检测**（gateCode 新增扫描）：`long-label`（单 DNS 标签 ≥40 字符，base32/hex 隧道块）、`txt-loop`（dnspython TXT 查询循环）、`txt-cli`（dig/nslookup TXT）、`resolve-fanout`（≥3 次 getaddrinfo/gethostbyname 枚举）。observe 落审计（v8-H 链，tool_name=v9_egress_dns_tunnel，task_id+kill_route 在 tool_input）；enforce 拒绝执行脚本。
 - 验证：`TestIsDoHEndpoint`（含 lookalike 负例）、`TestDetectTunnelSignatures`（4 签名 + 良性脚本负例）、`TestV9DoHDenyTaskScoped`（任务作用域/全局双路径 + off 降级）全绿。
 - 运行态：observe 继续；SHA256 见 SHA256-v21.txt（14166cb3a015d521…）。
+
+## v22（0.3.15-antihoneypot.22）— v9-A3-4 违规告警通知（§36 阶段 4）
+- **渠道告警**：违规命中（host gate + DNS 隧道签名同款 fire 路径）后 `v9NotifyViolation` 直发「通知渠道」里已配置的 email/webhook/钉钉/飞书等（复用 notify 包，不侵入 findings 中心的 dispatcher）。
+- **策略键 `egress_violation_notify`**：enforce（默认，仅 enforce 违规必发）/ always（observe 也发，收基线期推荐）/ off。GET 回显默认 enforce，PUT 三态校验非法值 400。
+- **节流**：同 host 10 分钟不重发（独立于 10s 审计节流）；内容含 host、mode、task 归属（kill_route）、累计次数、`/api/egress/violations` 回链。失败只记日志，绝不影响闸口本身。
+- **设置 UI**：v9-A 卡片新增「违规告警策略」下拉；类型定义同步。
+- 验证：`TestV9NotifyViolationPolicyGate`（off/enforce/always 三态 + 节流armed断言）+ v9 全量回归全绿。
+- **部署教训（重要）**：`artex.exe` 必须以**非沙箱**方式启动——沙箱监督器会在 worker spawn python/bash 子进程时硬杀整个进程树（3 次复现：领取意图后 30-45s 静默死亡 exit 1，无 panic 无事件日志）。非沙箱启动后同一意图 47s 正常跑完。
+- 运行态：observe 继续；SHA256 见 SHA256-v22.txt（8e7f1639…）。
