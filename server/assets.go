@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -578,6 +580,11 @@ func (s *Server) honeyProbeAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a := assets[0]
+	// 记节流戳：手动探测与自动探测（§19-1）共用 extra.last_probe 口径，手探过的
+	// 资产在窗口内不会再被自动重探。
+	if err := s.assetStore().MergeExtra(a.ID, map[string]any{"last_probe": time.Now().UTC().Format(time.RFC3339)}); err != nil {
+		log.Printf("[enrich] honeyprobe 节流戳写入失败 asset=%d: %v", a.ID, err)
+	}
 	if a.URL != "" {
 		eng.ProbeSite(a.ID, a.URL)
 		writeJSON(w, 200, map[string]any{"queued": "http", "url": a.URL})

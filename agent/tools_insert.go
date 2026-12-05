@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
@@ -363,6 +364,12 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					}
 					_ = t.as.AddAutoScope(taskID, typ, item.Domain, item.URL, svcIP)
 				}
+				// 反蜜罐 P1 §19-1：新登记的 HTTP service 资产异步排队蜜罐探测。
+				// 已打分 / 24h 内探过 / 引擎缺失则跳过（见 autoProbeHoneypot）；
+				// 节流状态存 extra.last_probe，worker/进程重启不重置。
+				if typ == "service" && item.URL != "" && id > 0 {
+					t.autoProbeHoneypot(id, item.URL)
+				}
 			}
 
 			return jsonResult(map[string]any{
@@ -371,6 +378,47 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 			})
 		},
 	)
+}
+
+// honeypotProbeThrottle is the minimum interval between automatic honeypot
+// probes for the same asset (anti-honeypot P1 §19 item 1).
+const honeypotProbeThrottle = 24 * time.Hour
+
+// honeypotProbeNeeded is the pure decision for auto-probing an asset: probe
+// only when the asset has no honeypot classification yet and its last probe
+// (auto or manual, recorded in extra.last_probe) is outside the throttle
+// window. A malformed/stale timestamp or missing extra both count as "probe".
+func honeypotProbeNeeded(extra map[string]any, now time.Time) bool {
+	if _, ok := extra["honeypot_score"]; ok {
+		return false // already classified — the gate acts on the score
+	}
+	if raw, ok := extra["last_probe"].(string); ok {
+		if at, perr := time.Parse(time.RFC3339, raw); perr == nil && now.Sub(at) < honeypotProbeThrottle {
+			return false // throttled
+		}
+	}
+	return true
+}
+
+// autoProbeHoneypot queues the enrich worker's HTTP probe (GET + honeypot
+// detection) for a newly persisted HTTP service asset, so agent-discovered
+// surfaces get classified without waiting for a manual probe (P1 §19 item 1).
+// Best-effort and async: the throttle marker is written before firing so
+// repeated re-reports of the same URL inside the window can't pile up probes
+// even when detection finds nothing (a clean probe writes no score). Failures
+// are silent here — enrich logs its own errors.
+func (t *ToolSet) autoProbeHoneypot(id int64, url string) {
+	if t.enrich == nil || t.as == nil || id <= 0 || url == "" {
+		return
+	}
+	assets, err := t.as.GetByIDs([]int64{id})
+	if err != nil || len(assets) == 0 || !honeypotProbeNeeded(assets[0].Extra, time.Now()) {
+		return
+	}
+	if merr := t.as.MergeExtra(id, map[string]any{"last_probe": time.Now().UTC().Format(time.RFC3339)}); merr != nil {
+		return // can't mark the throttle — skip rather than risk a probe storm
+	}
+	t.enrich.ProbeSite(id, url)
 }
 
 // addCompanyScope writes to company_scope table and triggers asset attribution.
