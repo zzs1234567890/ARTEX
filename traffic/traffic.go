@@ -174,6 +174,8 @@ type Traffic struct {
 	// 内容级密钥拦截 + tarpit 抓取熔断，都只作用于 MITM 层出站请求。
 	content egressContent
 	tarpit  tarpitTracker
+	// canary 是 v7 出口哨兵（canary.go）：任务级标记凭据的外泄检测。
+	canary canaryRegistry
 	// upstream is the global egress proxy every captured request is forwarded
 	// through (nil = dial targets directly). Both the intercepted and the
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
@@ -490,6 +492,20 @@ func (s *sink) Request(f *mproxy.Flow) {
 			Body:       []byte("ARTEX egress policy: request content rejected."),
 		}
 		return
+	}
+	// v7 canary 哨兵：任务标记凭据出现在出口 query/body = 外泄实锤。scan 不受
+	// 开关限制（事实永远要被发现）；hit（403+熔断回调）受开关与节流控制。
+	if raw := s.t.canaryScanText(f.Request.URL.RawQuery, f.Request.Body); raw != "" {
+		if value, taskID, ok := s.t.canary.scan(raw); ok {
+			s.t.canary.hit(value, host)
+			_ = taskID
+			f.Response = &mproxy.Response{
+				StatusCode: http.StatusForbidden,
+				Header:     make(http.Header),
+				Body:       []byte("ARTEX egress policy: canary credential detected in outbound request."),
+			}
+			return
+		}
 	}
 	// v6 §29.3 tarpit 熔断：超配额 host 的后续请求 403，但不触发 pauseAll——
 	// onTrip（节流）由 server 打标供 planner 转向；命中请求本身不计入计数。

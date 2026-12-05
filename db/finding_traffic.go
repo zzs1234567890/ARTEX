@@ -331,6 +331,30 @@ type RecordFindingInput struct {
 	AssetIDs                                             []int64
 }
 
+// v7 证据分级（反蜜罐规划 §33.3，借鉴 evo 的 Finding 三级制）。
+const (
+	// EvidenceLevelSelfClaimed 仅自述：无任何绑定证据，结论完全来自 worker 的
+	// 转述（含目标页面自称存在漏洞的情况——最常见的误报来源）。
+	EvidenceLevelSelfClaimed = "self-claimed"
+	// EvidenceLevelLocalVerified 附带了本地可验证证据文本（命令输出、日志等）。
+	EvidenceLevelLocalVerified = "local-verified"
+	// EvidenceLevelRemoteConfirmed 绑定了真实 HTTP 请求/响应往返（traffic refs）。
+	EvidenceLevelRemoteConfirmed = "remote-confirmed"
+)
+
+// GradeEvidenceLevel 是 finding 落库时的确定性分级：
+// 绑定流量往返 > 本地证据文本 > 仅自述。规则刻意保守——分级只反映"登记时带了
+// 什么"，不试图判断证据本身的真伪；人工复核时按级别排优先级即可。
+func GradeEvidenceLevel(trafficRefCount int, evidence string) string {
+	if trafficRefCount > 0 {
+		return EvidenceLevelRemoteConfirmed
+	}
+	if strings.TrimSpace(evidence) != "" {
+		return EvidenceLevelLocalVerified
+	}
+	return EvidenceLevelSelfClaimed
+}
+
 type RecordedFinding struct {
 	FindingID int64           `json:"finding_id,string"`
 	NodeID    int64           `json:"finding_node_id,string"`
@@ -361,7 +385,8 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 			return nil, errors.New("intent_id 必须是本任务的意图（关联任务意图只读）")
 		}
 	}
-	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
+	level := GradeEvidenceLevel(len(prepared), in.Evidence)
+	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "level": level, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
 	out := &RecordedFinding{}
 	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
 VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string(payload), in.Worker).Scan(&out.NodeID); err != nil {
@@ -382,8 +407,8 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 		assets = []int64{}
 	}
 	raw, _ := json.Marshal(assets)
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw)).Scan(&out.FindingID); err != nil {
+	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,evidence_level)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), level).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
 	// 在**同一事务**里登记一条推送事件：提交即保证「漏洞落库」与「推送任务存在」

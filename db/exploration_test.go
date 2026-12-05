@@ -294,3 +294,79 @@ func TestNodesPageQueryMatchesID(t *testing.T) {
 		t.Fatalf("non-existent id: total=%d nodes=%+v, want empty", total, nodes)
 	}
 }
+
+// TestDryIntentStreak covers the v7 consumption breaker query: consecutive
+// completed intents with no yields-to-finding edge count as a dry streak; a
+// finding-bearing intent resets it; running/open intents are ignored.
+func TestDryIntentStreak(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	expID, err := d.CreateExploration("test-dry", "消耗型熔断测试")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	es := d.Exploration(expID)
+
+	mkIntent := func(summary string) int64 {
+		id, err := es.AddIntent(map[string]any{"summary": summary}, 1, nil, "planner")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	mkFinding := func() int64 {
+		var id int64
+		if err := d.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,state) VALUES($1,'finding','{}','confirmed') RETURNING id`, expID).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	mkEdge := func(src, dst int64) {
+		if _, err := d.Exec(`INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id) VALUES($1,$2,'yields',$3)`, expID, src, dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setState := func(id int64, state string) {
+		if _, err := d.Exec(`UPDATE exploration_nodes SET state=$1 WHERE id=$2`, state, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// oldest → newest: i1 has a finding; i2/i3 dry; i4 still running (ignored)
+	i1, i2, i3 := mkIntent("has finding"), mkIntent("dry 1"), mkIntent("dry 2")
+	mkIntent("still running")
+	mkEdge(i1, mkFinding())
+	setState(i1, "done")
+	setState(i2, "done")
+	setState(i3, "done")
+
+	streak, err := es.DryIntentStreak()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if streak != 2 {
+		t.Fatalf("streak = %d, want 2", streak)
+	}
+
+	// newest intent produces a finding → streak resets to 0
+	i4 := mkIntent("newest with finding")
+	mkEdge(i4, mkFinding())
+	setState(i4, "exhausted")
+	if streak, _ := es.DryIntentStreak(); streak != 0 {
+		t.Fatalf("streak after productive intent = %d, want 0", streak)
+	}
+
+	// i4's finding edge removed → i4/i3/i2 all dry; the still-open intent must
+	// not mask them (it is excluded by the WHERE clause, not a streak stop)
+	if _, err := d.Exec(`DELETE FROM exploration_edges WHERE src_id=$1 AND rel='yields'`, i4); err != nil {
+		t.Fatal(err)
+	}
+	if streak, _ := es.DryIntentStreak(); streak != 3 {
+		t.Fatalf("streak after removing i4's finding = %d, want 3", streak)
+	}
+}

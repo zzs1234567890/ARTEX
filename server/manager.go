@@ -251,6 +251,8 @@ type Manager struct {
 	onEgressViolation func(host string)
 	// onTarpitTrip is the v6 tarpit-quota callback (server stamps assets; no pause).
 	onTarpitTrip func(host string)
+	// onCanaryHit is the v7 canary-exfil callback (server stamps assets + pauses all).
+	onCanaryHit func(value, host string)
 }
 
 // Settings keys the UI toggles at runtime.
@@ -273,6 +275,12 @@ const (
 	settingEgressContentDeny = "egress_content_deny_enabled"
 	settingTarpitEnabled     = "tarpit_enabled"
 	settingTarpitMaxReq      = "tarpit_max_req_per_host"
+	settingCanaryDetect      = "canary_detect_enabled"
+	settingDryRoundBreak     = "dry_round_break"
+
+	// defaultDryRoundBreak 是消耗型熔断的默认阈值（v7 §33.2）：连续 5 个完成
+	// 意图零 finding 才触发——真实侦察也会连续空手，但很少连到 5。
+	defaultDryRoundBreak = 5
 	defaultTarpitMaxReq      = 300
 	// 任务 token 预算（阶段 3）：单任务累计 input+output（cache 不计）上限。
 	// 未设置 = 默认 100 万；显式设为 0 = 关闭预算。每个 run 开始时读取并重建
@@ -830,6 +838,28 @@ func (m *Manager) applyAntiaiEgressSettings() {
 		}
 	}
 	m.traffic.SetTarpit(m.pg.GetBool(settingTarpitEnabled, true), limit)
+	m.traffic.SetCanaryDetect(m.pg.GetBool(settingCanaryDetect, true), func(value, host string) {
+		if fn := m.onCanaryHit; fn != nil {
+			fn(value, host)
+		}
+	})
+}
+
+// SetCanaryHitHandler installs the v7 canary-exfil callback: server stamps the
+// matching assets (canary_flag + 0.9) and pauses all running tasks (a leaked
+// platform-issued credential is direct evidence the worker was compromised).
+func (m *Manager) SetCanaryHitHandler(fn func(value, host string)) {
+	m.onCanaryHit = fn
+}
+
+// DryRoundBreakSetting echoes the v7 dry-streak breaker threshold (0=off).
+func (m *Manager) DryRoundBreakSetting() int {
+	if v, ok, err := m.pg.GetSetting(settingDryRoundBreak); err == nil && ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 0 {
+			return n
+		}
+	}
+	return defaultDryRoundBreak
 }
 
 // TarpitLimitSetting echoes the effective per-host request quota for GET /api/settings.

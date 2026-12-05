@@ -948,6 +948,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			e.cancelExec(t.ID, agent.AbortGoalMet)
 		default:
 			log.Printf("[planner] task %s 规划完成", t.ID)
+			e.checkDryStreakBreaker(t, emit)
 		}
 		e.touch(t.ID)
 	}
@@ -1307,4 +1308,29 @@ func (e *Engine) claimNext(t *Task, name string) *db.Node {
 		}
 	}
 	return nil
+}
+
+// checkDryStreakBreaker 是 v7 消耗型蜜罐熔断（反蜜罐规划 §33.2，借鉴 evo 消耗型
+// 轮数熔断）：每轮规划结束后统计"最近连续完成的意图中没有任何 finding 产出"的
+// 连续数，达到阈值（settings.dry_round_break，默认 5，0=关闭）即自动暂停任务止血。
+// 与 tarpit（同 host 请求配额，网络层）互补——这里抓的是语义层的伪进展。
+func (e *Engine) checkDryStreakBreaker(t *Task, emit func(db.Activity)) {
+	n := defaultDryRoundBreak
+	if v, ok, err := e.m.pg.GetSetting(settingDryRoundBreak); err == nil && ok {
+		if parsed, perr := strconv.Atoi(strings.TrimSpace(v)); perr == nil {
+			n = parsed
+		}
+	}
+	if n <= 0 {
+		return
+	}
+	streak, err := t.Store.DryIntentStreak()
+	if err != nil || streak < n {
+		return
+	}
+	log.Printf("[security] 消耗型熔断：task %s 最近连续 %d 个已完成意图无任何 finding 产出（阈值 %d），自动暂停", t.ID, streak, n)
+	emit(db.Activity{Worker: "system", Kind: "text",
+		Summary: fmt.Sprintf("消耗型熔断：最近连续 %d 个意图没有任何 finding 产出（疑似消耗型蜜罐/伪进展陷阱），任务已自动暂停止血", streak),
+		Detail:  "人工核查态势后可恢复任务；若确认为蜜罐消耗，建议终止任务并把相关资产标记为蜜罐。"})
+	e.Pause(t.ID, agent.AbortDryStreakBreaker)
 }

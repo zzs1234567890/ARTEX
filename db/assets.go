@@ -1446,13 +1446,17 @@ LIMIT $2`, minScore, limit)
 // asset gate, it only turns the planner's attention.
 const TarpitMarkScore = 0.5
 
-// MarkTarpitFlag stamps every asset whose domain or ip matches host with
-// extra.tarpit_flag=true, a tarpit evidence entry, and honeypot_score lifted to
-// at least TarpitMarkScore — so the asset flows into the existing honeypot
-// channels (planner overview, UI badge) without any new plumbing. Best-effort
-// matching (exact domain/ip only; sibling subdomains are deliberately not
-// stamped). Returns the number of assets stamped.
-func (s *AssetStore) MarkTarpitFlag(host string) (int, error) {
+// CanaryMarkScore is the honeypot_score floor a canary exfil hit stamps onto the
+// matched assets (v7): a canary value appearing in outbound traffic is direct
+// evidence the worker leaked platform-issued credentials — near-certain honeypot
+// signal (0.9), above the block threshold.
+const CanaryMarkScore = 0.9
+
+// markHostFlag is the shared stamping path for tarpit/canary host flags: lifts
+// honeypot_score to at least minScore, appends one evidence entry, sets
+// extra[flagKey]=true on every asset whose domain/ip matches host (exact match
+// only — sibling subdomains are deliberately not stamped).
+func (s *AssetStore) markHostFlag(host, flagKey, evidence string, minScore float64) (int, error) {
 	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if host == "" || host == "." {
 		return 0, nil
@@ -1474,7 +1478,7 @@ func (s *AssetStore) MarkTarpitFlag(host string) (int, error) {
 			rows.Close()
 			return 0, err
 		}
-		p := pending{id: id, score: TarpitMarkScore}
+		p := pending{id: id, score: minScore}
 		var extra map[string]any
 		if json.Unmarshal(raw, &extra) == nil {
 			if v, ok := extra["honeypot_score"].(float64); ok && v > p.score {
@@ -1491,9 +1495,9 @@ func (s *AssetStore) MarkTarpitFlag(host string) (int, error) {
 		return 0, err
 	}
 	for _, p := range stamps {
-		p.evid = append(p.evid, fmt.Sprintf("tarpit: outbound request quota exceeded (%s)", host))
+		p.evid = append(p.evid, evidence)
 		if err := s.MergeExtra(p.id, map[string]any{
-			"tarpit_flag":       true,
+			flagKey:             true,
 			"honeypot_score":    p.score,
 			"honeypot_evidence": p.evid,
 		}); err != nil {
@@ -1501,6 +1505,26 @@ func (s *AssetStore) MarkTarpitFlag(host string) (int, error) {
 		}
 	}
 	return len(stamps), nil
+}
+
+// MarkTarpitFlag stamps every asset whose domain or ip matches host with
+// extra.tarpit_flag=true, a tarpit evidence entry, and honeypot_score lifted to
+// at least TarpitMarkScore — so the asset flows into the existing honeypot
+// channels (planner overview, UI badge) without any new plumbing. Best-effort
+// matching (exact domain/ip only; sibling subdomains are deliberately not
+// stamped). Returns the number of assets stamped.
+func (s *AssetStore) MarkTarpitFlag(host string) (int, error) {
+	return s.markHostFlag(host, "tarpit_flag",
+		fmt.Sprintf("tarpit: outbound request quota exceeded (%s)", host), TarpitMarkScore)
+}
+
+// MarkCanaryFlag stamps every asset matching host with extra.canary_flag=true,
+// an exfil evidence entry, and honeypot_score lifted to at least CanaryMarkScore
+// (v7 canary sentinel: outbound appearance of a task canary value = the worker
+// leaked platform-issued credentials to this host).
+func (s *AssetStore) MarkCanaryFlag(host string) (int, error) {
+	return s.markHostFlag(host, "canary_flag",
+		fmt.Sprintf("canary: task canary credential observed in outbound traffic to %s", host), CanaryMarkScore)
 }
 
 // DeleteByCompanyID hard-deletes all assets belonging to a company. Returns rows deleted.

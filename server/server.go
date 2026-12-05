@@ -47,6 +47,12 @@ type Server struct {
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
 
+	// setupToken 是未初始化实例的首启接管防线（v7 auth_setup.go，CVE-2026-140422
+	// 修复形态）：init 接口必须携带它；loginLimiter 是登录失败限速器。
+	setupToken     string
+	setupTokenPath string
+	loginLimiter   *loginLimiter
+
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count
 	// free slots off the same snapshot and over-promote past the limit.
@@ -74,6 +80,11 @@ type Server struct {
 	// cleared alongside chatBusy under chatMu. Aborting a run does NOT touch the P3
 	// trigger queue — the drain goroutine simply proceeds to the next queued fire.
 	chatCancel map[string]context.CancelCauseFunc
+
+	// canaryMu/canaries 是 v7 外泄哨兵的任务级标记值缓存（taskID → 2 个 canary）。
+	// 惰性生成（worker 首次组装 system prompt 时），同时注册进 MITM 层扫描表。
+	canaryMu   sync.Mutex
+	canaries   map[string][]string
 
 	// triggerQ buffers P3 trigger fires PER AGENT. A per-agent "pump" launches runs up
 	// to a concurrency limit derived from the agent's策略: serial → limit 1 (+ optional
@@ -151,6 +162,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
+		loginLimiter:   newLoginLimiter(),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
 	s.initSideQuestions()
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
@@ -261,6 +273,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.m.SetEgressViolationHandler(s.pauseAllOnEgressViolation)
 	// tarpit 抓取熔断（反蜜罐 v6 §29.3）：host 请求超配额后 403 并打标资产（不 pause）。
 	s.m.SetTarpitTripHandler(s.onTarpitTrip)
+	// canary 外泄哨兵（反蜜罐 v7）：任务标记凭据出现在出口流量 = 外泄实锤，
+	// 打标资产（canary_flag + 0.9）并全量暂停任务。
+	s.m.SetCanaryHitHandler(s.onCanaryHit)
 	// 进程内直连出口同样过 deny 名单（反蜜罐 P0 §6.5）：远程 MCP 客户端与自定义
 	// http 工具不经过 MITM 代理，须显式接入同一份名单，命中并计入熔断。
 	mcphttp.EgressDenyCheck = func(host string) error {
@@ -269,9 +284,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		}
 		return nil
 	}
+	// CVE-2026-140422 修复（v7 §33.4）：未初始化实例生成 setup token，init 接口
+	// 必须携带——防暴露面可达的未初始化实例被任意接管。
+	s.ensureSetupToken(keyDir)
 	return s
 }
-
 // Restored deadline and worker loops must inherit the same context as new tasks,
 // including the side-question checkpoint publisher installed during startup.
 func (s *Server) restoreTaskRuntimes() {
@@ -3354,6 +3371,11 @@ func (s *Server) settingsPayload() map[string]any {
 		"egress_content_deny_enabled": s.m.pg.GetBool(settingEgressContentDeny, true),
 		"tarpit_enabled":              s.m.pg.GetBool(settingTarpitEnabled, true),
 		"tarpit_max_req_per_host":     s.m.TarpitLimitSetting(),
+		// canary 外泄哨兵（反蜜罐 v7）：任务标记凭据出口命中 = 外泄实锤（403+熔断+打标）。
+		"canary_detect_enabled": s.m.pg.GetBool(settingCanaryDetect, true),
+		// 消耗型熔断（反蜜罐 v7 §33.2）：连续 N 个完成意图零 finding → 自动暂停。
+		// 0=关闭；默认 5。每轮规划后读取，即时生效。
+		"dry_round_break": s.m.DryRoundBreakSetting(),
 		// 任务 token 预算（反蜜罐 P0 阶段 3）：单任务累计 input+output 上限（cache
 		// 不计）。默认 100 万；0=关闭。耗尽后执行类工具停用、写回类保留（软收尾）。
 		// 每 run 开始读取，下一次 run 生效。
@@ -3420,6 +3442,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		EgressContentDenyEnabled *bool `json:"egress_content_deny_enabled"`
 		TarpitEnabled            *bool `json:"tarpit_enabled"`
 		TarpitMaxReqPerHost      *int  `json:"tarpit_max_req_per_host"`
+		CanaryDetectEnabled      *bool `json:"canary_detect_enabled"`
+		DryRoundBreak            *int  `json:"dry_round_break"`
 		// 任务 token 预算（反蜜罐 P0 阶段 3）。0=关闭；>0=单任务累计 input+output
 		// 上限。每次 run 开始读取，下一次 run 生效（无需热更钩子）。
 		MaxTaskTokens *int `json:"max_task_tokens"`
@@ -3568,7 +3592,23 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if req.EgressContentDenyEnabled != nil || req.TarpitEnabled != nil || req.TarpitMaxReqPerHost != nil {
+	if req.CanaryDetectEnabled != nil {
+		if err := s.m.pg.SetBool(settingCanaryDetect, *req.CanaryDetectEnabled); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.DryRoundBreak != nil {
+		if *req.DryRoundBreak < 0 {
+			writeErr(w, 400, "dry_round_break 不能为负（0=关闭）")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingDryRoundBreak, strconv.Itoa(*req.DryRoundBreak)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.EgressContentDenyEnabled != nil || req.TarpitEnabled != nil || req.TarpitMaxReqPerHost != nil || req.CanaryDetectEnabled != nil {
 		s.m.applyAntiaiEgressSettings()
 	}
 	if req.MaxTaskTokens != nil {

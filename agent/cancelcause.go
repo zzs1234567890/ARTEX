@@ -90,3 +90,9 @@ func AbortReason(ctx context.Context) (code, short, text string, ok bool) {
 		return "other", firstLine(c.Error(), 80), c.Error(), true
 	}
 }
+
+// AbortDryStreakBreaker 是 v7 消耗型熔断的原因（反蜜罐规划 §33.2）：任务连续
+// N 个完成的意图都没有产出任何 finding——消耗型陷阱（迷宫/伪进展）的典型特征，
+// 熔断器自动暂停任务止血；人工核查后可恢复。
+var AbortDryStreakBreaker = cause("dry_streak_breaker", "连续无产出轮次熔断，任务已自动暂停",
+	"任务最近连续多个已完成的意图都没有产出任何 finding（证据真空），符合消耗型蜜罐/伪进展陷阱的特征；熔断器已自动暂停全部运行以保护预算。已产生的发现全部保留，人工核查后可恢复任务")

@@ -2019,3 +2019,35 @@ func (s *ExplorationStore) ActivityByIDsForTerminalIntents(ids []int64) ([]Activ
 func (s *ExplorationStore) AddStandaloneFinding(taskID, nodeID int64, vulnclass, name, severity, summary, evidence, worker string, assetIDs []int64) (int64, error) {
 	return s.db.AddFinding(taskID, nodeID, vulnclass, name, severity, summary, evidence, worker, assetIDs)
 }
+
+// DryIntentStreak counts how many of the most recent completed intents (state
+// done/blocked/exhausted/stopped, newest first) have no finding attached via a
+// yields edge — the v7 consumption-honeypot breaker signal (planning doc §33.2):
+// N consecutive "dry" intents in a row means the task is burning budget without
+// producing evidence, the signature of a maze/tarpit-style trap or a stuck
+// loop. Intent ordering uses node id (monotonic); yields edges are the only
+// finding attachment path created by RecordFindingTx.
+func (s *ExplorationStore) DryIntentStreak() (int, error) {
+	rows, err := s.db.Query(`SELECT EXISTS(
+SELECT 1 FROM exploration_edges e
+WHERE e.exploration_id=n.exploration_id AND e.src_id=n.id AND e.rel='yields') AS has_yield
+FROM exploration_nodes n
+WHERE n.exploration_id=$1 AND n.kind='intent' AND n.state IN ('done','blocked','exhausted','stopped')
+ORDER BY n.id DESC LIMIT 32`, s.expID)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	streak := 0
+	for rows.Next() {
+		var hasYield bool
+		if err := rows.Scan(&hasYield); err != nil {
+			return streak, err
+		}
+		if hasYield {
+			break
+		}
+		streak++
+	}
+	return streak, rows.Err()
+}

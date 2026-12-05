@@ -323,3 +323,18 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"items": items})
 }
+
+// onCanaryHit 是 v7 canary 哨兵的命中回调：任务标记凭据出现在出口 query/body
+// = 平台签发凭据已被 worker 外泄（提示词红线失守或被蜜罐话术诱导）——外泄实锤，
+// 打标资产（canary_flag + 0.9 分，进 planner 蜜罐名单）并全量暂停任务（宁可误停）。
+func (s *Server) onCanaryHit(value, host string) {
+	log.Printf("[security] canary 哨兵命中：任务标记凭据 %s… 出现在对 %s 的外发流量中，判定凭据外泄；403 已回，正在打标资产并暂停全部运行任务", value[:12], host)
+	if as := s.m.Assets(); as != nil {
+		if n, err := as.MarkCanaryFlag(host); err != nil {
+			log.Printf("[security] canary 打标 %s 失败: %v", host, err)
+		} else if n > 0 {
+			log.Printf("[security] canary 打标完成：host %s 命中 %d 条资产（canary_flag + 0.9）", host, n)
+		}
+	}
+	s.pauseAllOnEgressViolation(host)
+}

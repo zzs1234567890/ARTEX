@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -317,6 +318,8 @@ type FindingDTO struct {
 	Status    string `json:"status"`         // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
 	Summary   string `json:"summary"`
 	Evidence  string `json:"evidence"`
+	// v7 证据分级（借鉴 evo Finding 三级制）：self-claimed / local-verified / remote-confirmed。
+	EvidenceLevel string `json:"evidence_level,omitempty"`
 	Report    string `json:"report,omitempty"` // 详细报告(Markdown);仅详情接口返回,列表为空
 
 	IntentID        string            `json:"intent_id,omitempty"`
@@ -375,20 +378,38 @@ type findingPayload struct {
 	Severity  string          `json:"severity"`
 	Summary   string          `json:"summary"`
 	Evidence  json.RawMessage `json:"evidence"`
+	Level     string          `json:"level"` // v7: evidence_level 冗余进顶层（RecordFindingTx 写入）
 }
 
 func findingDTO(n *db.Node) FindingDTO {
 	var p findingPayload
 	_ = json.Unmarshal(n.Payload, &p)
+	level := p.Level
+	if level == "" {
+		// v7 之前的节点没有顶层 level：回退读 evidence 对象里的 level，仍没有则按
+		// 有无 poc 文本判 self-claimed/local-verified（旧库确定性回填展示口径）。
+		var ev struct {
+			Level string `json:"level"`
+			Poc   string `json:"poc"`
+		}
+		if json.Unmarshal(p.Evidence, &ev) == nil && ev.Level != "" {
+			level = ev.Level
+		} else if strings.TrimSpace(ev.Poc) != "" {
+			level = db.EvidenceLevelLocalVerified
+		} else {
+			level = db.EvidenceLevelSelfClaimed
+		}
+	}
 	d := FindingDTO{
-		ID:        i64s(n.ID),
-		VulnClass: p.VulnClass,
-		Name:      p.Name,
-		Severity:  p.Severity,
-		Status:    db.FindingPending,
-		Summary:   p.Summary,
-		Evidence:  rawString(p.Evidence),
-		TS:        rfc3339(n.CreatedAt),
+		ID:            i64s(n.ID),
+		VulnClass:     p.VulnClass,
+		Name:          p.Name,
+		Severity:      p.Severity,
+		Status:        db.FindingPending,
+		Summary:       p.Summary,
+		Evidence:      rawString(p.Evidence),
+		EvidenceLevel: level,
+		TS:            rfc3339(n.CreatedAt),
 	}
 	if n.SourceTaskID > 0 {
 		d.SourceTaskID = i64s(n.SourceTaskID)

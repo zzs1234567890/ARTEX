@@ -1146,6 +1146,8 @@ CREATE TRIGGER trg_conversation_retest_delete BEFORE DELETE ON conversations
 
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS evidence_version BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_evidence_version BIGINT NOT NULL DEFAULT 0;
+-- v7 反蜜罐 §33.3：证据分级（借鉴 evo Finding 三级制）。self-claimed=仅自述 / local-verified=附本地可验证证据 / remote-confirmed=绑定真实流量往返。旧库自动补列。
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS evidence_level TEXT NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS traffic_evidence_snapshots (
     id TEXT PRIMARY KEY,

@@ -169,11 +169,18 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "密码已设置")
 		return
 	}
+	// CVE-2026-140422 修复（v7 §33.4）：未初始化实例的 init 必须携带 setup token
+	// （启动时生成于程序目录 setup-token，0600）——暴露面可达的未初始化实例不再
+	// 可被任意人接管。
 	var req struct {
-		Password string `json:"password"`
+		Password   string `json:"password"`
+		SetupToken string `json:"setup_token"`
 	}
 	if err := decode(r, &req); err != nil || req.Password == "" {
 		writeErr(w, 400, "密码不能为空")
+		return
+	}
+	if !s.requireSetupToken(w, req.SetupToken) {
 		return
 	}
 	if msg := validatePassword(req.Password); msg != "" {
@@ -197,6 +204,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "密码已设置")
 		return
 	}
+	s.consumeSetupToken() // 初始化成功 → setup token 即刻失效（防重放接管）
 	tok, err := signJWT(s.jwtKey)
 	if err != nil {
 		writeErr(w, 500, "token 生成失败")
@@ -259,9 +267,16 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 }
 
 // POST /api/auth/login — validates username/password and returns a JWT.
+// 带 15 分钟窗口 10 次失败限速（按源 IP）：authLogin 此前无限速，公网部署下可
+// 被无限爆破（同一 CVE 文章指出的第二个问题）。
 func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
+		return
+	}
+	ip := clientIP(r)
+	if s.loginLimiter.blocked(ip) {
+		writeErr(w, 429, "登录失败次数过多，请稍后再试")
 		return
 	}
 	var req struct {
@@ -273,6 +288,7 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Username != "ARTEX" {
+		s.loginLimiter.recordFailure(ip)
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
@@ -286,9 +302,11 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)); err != nil {
+		s.loginLimiter.recordFailure(ip)
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
+	s.loginLimiter.reset(ip)
 	tok, err := signJWT(s.jwtKey)
 	if err != nil {
 		writeErr(w, 500, "token 生成失败")
