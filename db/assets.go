@@ -1265,6 +1265,50 @@ FROM assets WHERE $1 = ANY(task_ids)`, taskID)
 	return out, nil
 }
 
+// AllAssetHosts returns the union of every asset's domain/ip/url-host across all
+// tasks. v9-A (§35) uses this as the "task target" side of the outbound
+// allowlist: every registered target host is a legitimate destination, so a C2
+// address that was never registered as an asset stays off-list. Hosts are
+// lower-cased and de-duplicated.
+func (s *AssetStore) AllAssetHosts() ([]string, error) {
+	return allAssetHosts(s.db)
+}
+
+func allAssetHosts(q rowsQuerier) ([]string, error) {
+	rows, err := q.Query(`
+SELECT COALESCE(domain,''), COALESCE(ip,''), COALESCE(url,'') FROM assets`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	hosts := map[string]struct{}{}
+	for rows.Next() {
+		var domain, ip, rawURL string
+		if err := rows.Scan(&domain, &ip, &rawURL); err != nil {
+			return nil, err
+		}
+		for _, h := range []string{domain, ip} {
+			if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+				hosts[h] = struct{}{}
+			}
+		}
+		if u, err := url.Parse(rawURL); err == nil {
+			if h := strings.ToLower(u.Hostname()); h != "" {
+				hosts[h] = struct{}{}
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(hosts))
+	for h := range hosts {
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 // HostsForTaskDeletion returns hosts that belong to the task being deleted and
 // are not referenced by any other live task. Current-task candidates include
 // both task_ids ownership and exploration anchors so legacy seeded assets (which
@@ -1456,6 +1500,23 @@ const CanaryMarkScore = 0.9
 // honeypot_score to at least minScore, appends one evidence entry, sets
 // extra[flagKey]=true on every asset whose domain/ip matches host (exact match
 // only — sibling subdomains are deliberately not stamped).
+// HostExists reports whether host is registered as an asset (domain/ip/url host).
+// v9-A (§35) calls this as a live fallback for freshly-registered targets so a
+// new asset is on the allowlist immediately, without waiting for a gate rebuild.
+func (s *AssetStore) HostExists(host string) (bool, error) {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "" {
+		return false, nil
+	}
+	var one int
+	err := s.db.QueryRow(`SELECT 1 FROM assets WHERE domain=$1 OR ip=$1 OR url LIKE $2 LIMIT 1`,
+		host, "%://"+host+"/%").Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func (s *AssetStore) markHostFlag(host, flagKey, evidence string, minScore float64) (int, error) {
 	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if host == "" || host == "." {

@@ -38,17 +38,35 @@ const legacySSEProtocolVersion = "2024-11-05"
 // policy as proxied traffic (anti-honeypot P0 §6.5).
 var EgressDenyCheck func(host string) error
 
-// checkEgress validates the host of rawURL against EgressDenyCheck. A malformed
-// URL fails closed as well — an unparseable endpoint is refused, not dialed.
+// EgressAllowCheck, when non-nil, is the v9-A outbound allowlist gate (§35).
+// It returns a non-nil error only when the host is off-list AND the gate is in
+// enforce mode; observe mode logs/audits inside the callback and returns nil.
+// Like deny, it is consulted on every outbound request this client makes, so
+// every MCP transport (Streamable HTTP, legacy SSE, session close) is covered.
+var EgressAllowCheck func(host string) error
+
+// checkEgress validates the host of rawURL against the deny list and the v9-A
+// allowlist. A malformed URL fails closed as well — an unparseable endpoint is
+// refused, not dialed.
 func checkEgress(rawURL string) error {
-	if EgressDenyCheck == nil {
-		return nil
+	if EgressDenyCheck == nil && EgressAllowCheck == nil {
+		return nil // no gate configured — preserve pre-v9 behavior exactly
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Hostname() == "" {
 		return fmt.Errorf("mcp egress check: unparseable endpoint URL %q", rawURL)
 	}
-	return EgressDenyCheck(u.Hostname())
+	if EgressDenyCheck != nil {
+		if err := EgressDenyCheck(u.Hostname()); err != nil {
+			return err
+		}
+	}
+	if EgressAllowCheck != nil {
+		if err := EgressAllowCheck(u.Hostname()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ToolName mirrors mcp.ToolName so remote tools share the mcp__server__tool scheme.

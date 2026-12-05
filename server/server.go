@@ -290,6 +290,17 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		}
 		return nil
 	}
+	// v9-A 应用层 allowlist 闸口（§35）：远程 MCP 出站同样过白名单。
+	// onViolation 走与 deny 同一条熔断链；observe 模式只告警不拦。
+	v9Rec := newV9AllowRecorder(s)
+	s.m.egressAllow.onViolation = v9Rec.fire
+	mcphttp.EgressAllowCheck = func(host string) error {
+		d := s.m.egressAllow.check(host)
+		if d.Blocked {
+			return fmt.Errorf("egress allowlist: host %q off-list (enforced)", host)
+		}
+		return nil
+	}
 	// CVE-2026-140422 修复（v7 §33.4）：未初始化实例生成 setup token，init 接口
 	// 必须携带——防暴露面可达的未初始化实例被任意接管。
 	s.ensureSetupToken(keyDir)
@@ -3338,6 +3349,7 @@ func (s *Server) settingsPayload() map[string]any {
 			maxTaskTokens = n
 		}
 	}
+	v9AllowMode, v9AllowHosts := egressAllowSettings(s.m.egressAllow)
 	return map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
 		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
@@ -3371,6 +3383,10 @@ func (s *Server) settingsPayload() map[string]any {
 		// 的目标请求在记录代理层本地 403，且每次违规自动暂停全部运行中任务。
 		"egress_deny_enabled": egressDenyEnabled,
 		"egress_deny_hosts":   egressDenyHosts,
+		// v9-A 出站 allowlist（§35）：off/observe/enforce + 工具源白名单。
+		// 任务目标 host 自动从 assets 合并，不在此键里。
+		"egress_allow_mode":  v9AllowMode,
+		"egress_allow_hosts": v9AllowHosts,
 		// 反 AI 蜜罐出口防线（反蜜罐 v6 §29.2/§29.3）。内容级密钥拦截默认开：
 		// 外发 query/body 命中密钥形态 → 403 + 全任务暂停（宁可误停）。tarpit 每
 		// host 请求配额默认 300：超限后该 host 后续请求 403 并打标资产（不 pause）。
@@ -3444,6 +3460,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// 或 CIDR；enabled=false 时仅可观测不阻断。改动即时生效，无需重启。
 		EgressDenyEnabled *bool   `json:"egress_deny_enabled"`
 		EgressDenyHosts   *string `json:"egress_deny_hosts"`
+		// v9-A 出站 allowlist（§35）。mode=off/observe/enforce；非法值 400。
+		EgressAllowMode  *string `json:"egress_allow_mode"`
+		EgressAllowHosts *string `json:"egress_allow_hosts"`
 		// 反 AI 蜜罐出口防线（反蜜罐 v6 §29.2/§29.3）。改动即时生效，无需重启。
 		EgressContentDenyEnabled *bool `json:"egress_content_deny_enabled"`
 		TarpitEnabled            *bool `json:"tarpit_enabled"`
@@ -3573,6 +3592,32 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.m.applyEgressDenySettings()
+	}
+	// v9-A 出站 allowlist（§35）：mode 三态校验，hosts 工具源白名单。
+	// 改动即时生效——重建不可变 policy 并原子换入（无需重启）。
+	if req.EgressAllowMode != nil || req.EgressAllowHosts != nil {
+		if req.EgressAllowMode != nil {
+			mode := strings.TrimSpace(strings.ToLower(*req.EgressAllowMode))
+			switch mode {
+			case "off", "observe", "enforce":
+			default:
+				writeErr(w, 400, "egress_allow_mode 必须是 off、observe 或 enforce")
+				return
+			}
+			if err := s.m.pg.SetSetting(settingEgressAllowMode, mode); err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+		}
+		if req.EgressAllowHosts != nil {
+			if err := s.m.pg.SetSetting(settingEgressAllowHosts, strings.TrimSpace(*req.EgressAllowHosts)); err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+		}
+		if s.m.egressAllow != nil {
+			s.m.egressAllow.rebuildEgressAllow()
+		}
 	}
 	// 反 AI 蜜罐出口防线（反蜜罐 v6 §29.2/§29.3）：内容级密钥拦截 + tarpit 配额，
 	// 与 deny 名单同款即时生效。

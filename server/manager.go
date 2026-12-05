@@ -249,6 +249,9 @@ type Manager struct {
 	// onEgressViolation is the server-installed circuit-breaker callback fired
 	// (throttled per host) when the egress deny list blocks a request.
 	onEgressViolation func(host string)
+	// egressAllow is the v9-A application-layer outbound allowlist gate (§35).
+	// Immutable policy behind an atomic pointer; rebuilt on settings/asset changes.
+	egressAllow *egressAllowState
 	// onTarpitTrip is the v6 tarpit-quota callback (server stamps assets; no pause).
 	onTarpitTrip func(host string)
 	// onCanaryHit is the v7 canary-exfil callback (server stamps assets + pauses all).
@@ -407,6 +410,10 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		log.Printf("[llmusage] create table: %v", err)
 	}
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	// v9-A (§35): outbound allowlist gate. onViolation is wired in Server.New
+	// (same circuit breaker as the deny list); rebuild here for the initial policy.
+	m.egressAllow = &egressAllowState{pg: pg, assets: pg.Assets()}
+	m.egressAllow.rebuildEgressAllow()
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {

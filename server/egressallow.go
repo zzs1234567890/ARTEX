@@ -1,0 +1,206 @@
+package server
+
+import (
+	"log"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/egressallow"
+)
+
+// Settings keys for the v9-A outbound allowlist gate (§35). Mode is one of
+// off/observe/enforce (default off — zero impact on existing pentests); hosts is
+// a comma-separated tool-source allowlist (pip/npm mirrors, LLM API host, …).
+// Task target hosts come from assets (db.AllAssetHosts), merged at rebuild time.
+const (
+	settingEgressAllowMode  = "egress_allow_mode"
+	settingEgressAllowHosts = "egress_allow_hosts"
+)
+
+// egressAllowState is the hot-swappable gate state. The Policy is immutable;
+// a settings change rebuilds a fresh one and atomically swaps it in.
+type egressAllowState struct {
+	policy atomic.Pointer[egressallow.Policy]
+	pg     *db.DB
+	assets *db.AssetStore
+	// assetOK caches freshly-registered asset hosts (positive only, short TTL).
+	assetMu sync.Mutex
+	assetOK map[string]time.Time
+	// onViolation is fired (throttled by the caller) for an off-list host in
+	// observe/enforce mode. Wired to the same circuit breaker as the deny list.
+	onViolation func(host string, mode egressallow.Mode)
+}
+
+// rebuildEgressAllow loads mode + tool-source hosts from settings, merges all
+// asset hosts as task targets, and swaps a new policy in. Called at startup and
+// on PUT /api/settings changes. Missing/invalid settings → off (fail-open by
+// design, §35.1 principle 1 & 3).
+func (e *egressAllowState) rebuildEgressAllow() {
+	mode := egressallow.ModeOff
+	if v, ok, err := e.pg.GetSetting(settingEgressAllowMode); err == nil && ok {
+		mode = egressallow.Mode(v)
+	}
+	toolHosts, _, _ := e.pg.GetSetting(settingEgressAllowHosts)
+	var assetHosts []string
+	if e.assets != nil {
+		h, err := e.assets.AllAssetHosts()
+		if err != nil {
+			log.Printf("[v9-A] asset host reload failed: %v (gate keeps prior allowlist)", err)
+			return // keep previous policy rather than losing all task targets
+		}
+		assetHosts = h
+	}
+	policy := egressallow.New(mode, toolHosts, assetHosts)
+	e.policy.Store(policy)
+	log.Printf("[v9-A] egress allowlist rebuilt: mode=%s tool_hosts=%q asset_hosts=%d", mode, toolHosts, len(assetHosts))
+}
+
+// check evaluates host against the current policy. Returns the decision; the
+// caller decides what to do with observe (log/audit, don't block) vs enforce
+// (block + circuit breaker).
+func (e *egressAllowState) check(host string) egressallow.Decision {
+	if e == nil {
+		return egressallow.Decision{Allowed: true, Mode: egressallow.ModeOff, Host: host, Reason: "gate absent"}
+	}
+	p := e.policy.Load()
+	if p == nil {
+		return egressallow.Decision{Allowed: true, Mode: egressallow.ModeOff, Host: host, Reason: "gate not initialized"}
+	}
+	d := p.Check(host)
+	if (d.Observed || d.Blocked) && e.onViolation != nil {
+		e.onViolation(host, d.Mode)
+	}
+	return d
+}
+
+// checkWithAssetFallback adds a live asset lookup for off-list hosts so a
+// target registered after the last policy rebuild is immediately allowed.
+// Positive results are cached briefly (assetCacheTTL) to avoid a DB hit on
+// every tool call in a pentest loop; negatives are NOT cached (a just-added
+// asset must take effect at once).
+func (e *egressAllowState) checkWithAssetFallback(host string) egressallow.Decision {
+	d := e.check(host)
+	if d.Allowed || d.Mode == egressallow.ModeOff || e.assets == nil {
+		return d
+	}
+	now := time.Now()
+	e.assetMu.Lock()
+	if e.assetOK == nil {
+		e.assetOK = map[string]time.Time{}
+	}
+	if exp, ok := e.assetOK[normalizeGateHost(host)]; ok && now.Before(exp) {
+		e.assetMu.Unlock()
+		return egressallow.Decision{Allowed: true, Mode: d.Mode, Host: host, Reason: "live asset (cached)"}
+	}
+	e.assetMu.Unlock()
+	exists, err := e.assets.HostExists(host)
+	if err != nil {
+		log.Printf("[v9-A] asset host lookup failed for %q: %v", host, err)
+		return d // fail to the gate verdict on lookup error
+	}
+	if exists {
+		e.assetMu.Lock()
+		e.assetOK[normalizeGateHost(host)] = now.Add(assetCacheTTL)
+		e.assetMu.Unlock()
+		return egressallow.Decision{Allowed: true, Mode: d.Mode, Host: host, Reason: "live asset"}
+	}
+	return d
+}
+
+const assetCacheTTL = 10 * time.Second
+
+func normalizeGateHost(s string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(s), "."))
+}
+
+// egressAllowSettings echoes the effective config for GET /api/settings.
+func egressAllowSettings(st *egressAllowState) (mode string, hosts string) {
+	mode = string(egressallow.ModeOff)
+	hosts = ""
+	if st == nil || st.pg == nil {
+		return
+	}
+	if v, ok, _ := st.pg.GetSetting(settingEgressAllowMode); ok {
+		mode = string(egressallow.Mode(v))
+	}
+	if v, ok, _ := st.pg.GetSetting(settingEgressAllowHosts); ok {
+		hosts = v
+	}
+	return
+}
+
+// v9AllowViolation records an off-list outbound attempt. observe mode only logs
+// + audits (no task pause, §35.1 observe-first); enforce mode additionally fires
+// the circuit breaker (pause all running tasks). Throttled per host so a retry
+// storm cannot flood the audit table or log.
+const v9AllowThrottle = 10 * time.Second
+
+type v9AllowRecoder struct {
+	mu     sync.Mutex
+	last   map[string]time.Time
+	server *Server
+}
+
+func newV9AllowRecorder(s *Server) *v9AllowRecoder {
+	return &v9AllowRecoder{last: map[string]time.Time{}, server: s}
+}
+
+func (r *v9AllowRecoder) fire(host string, mode egressallow.Mode) {
+	r.mu.Lock()
+	now := time.Now()
+	if now.Sub(r.last[host]) < v9AllowThrottle {
+		r.mu.Unlock()
+		return
+	}
+	r.last[host] = now
+	r.mu.Unlock()
+
+	switch mode {
+	case egressallow.ModeEnforce:
+		log.Printf("[v9-A][ENFORCE] 出站目标 %q 不在 allowlist，已拦截并熔断全部任务", host)
+		r.server.pauseAllOnEgressViolation(host)
+	default:
+		log.Printf("[v9-A][observe] 出站目标 %q 不在 allowlist（仅告警，未拦截）", host)
+	}
+	// Audit: v8-H hash chain is append-only over immutable fields; source=baseline
+	// (§35.2) distinguishes gate hits from rule/judge/human decisions.
+	if r.server.m != nil && r.server.m.pg != nil {
+		reason := "v9-A egress allowlist off-list (" + string(mode) + "): " + host
+		input := []byte(`{"host":"` + host + `","mode":"` + string(mode) + `"}`)
+		if id, err := r.server.m.pg.CreateDecidedIntercept(0, 0, "", "egress-allow", "v9_egress_gate", input, "denied", reason); err != nil {
+			log.Printf("[v9-A] audit write failed: %v", err)
+		} else {
+			// decision_source is inferred as "unknown" for a rule-less gate hit;
+			// stamp "baseline" explicitly (v8-H value domain, §35.2). This column
+			// is NOT hashed by v8-H (it mutates after insert), so the chain stays intact.
+			if _, uerr := r.server.m.pg.Exec(`UPDATE intercept_pending SET decision_source='baseline' WHERE id=$1`, id); uerr != nil {
+				log.Printf("[v9-A] audit source stamp failed: %v", uerr)
+			}
+		}
+	}
+}
+
+// gateHosts checks every host against the v9-A gate. Returns (blocked, reason).
+// Callers block only when blocked=true (enforce mode); observe mode returns
+// blocked=false after the violation callback has logged/audited it.
+func (s *Server) gateHosts(hosts []string, toolName string) (bool, string) {
+	if s == nil || s.m == nil || s.m.egressAllow == nil {
+		return false, ""
+	}
+	for _, h := range hosts {
+		d := s.m.egressAllow.checkWithAssetFallback(h)
+		if d.Blocked {
+			return true, "egress allowlist: " + h + " 不在允许范围（enforce）"
+		}
+	}
+	return false, ""
+}
+
+// gateCode extracts network-literal hosts from a script and runs the gate.
+// Used by the script tool — the primary reverse-shell egress path.
+func (s *Server) gateCode(code, toolName string) (bool, string) {
+	return s.gateHosts(egressallow.ExtractHosts(code), toolName)
+}
