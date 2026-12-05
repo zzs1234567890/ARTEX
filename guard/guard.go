@@ -94,10 +94,12 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		}
 		// 代码级 ask（v6 §29.4.2）：UA/指纹一致性纪律。命中交人工审批——批准后
 		// 不直接放行，继续落到下方 DB 规则评估（deny 规则仍有机会拦）；interceptor
-		// 未接线的部署（guard 单独运行）退化为放行+审计留痕。
+		// 未接线的部署（guard 单独运行）退化为放行+审计留痕。审计只在退化放行时
+		// 单独记录：拒绝走 block（自带审计）、批准走下方主流程 allow，避免重复条目。
 		if id, hit := hardAskUA(normalizeCmd(cmd)); hit {
-			g.record(ev.ToolName, "allow", "hardpolicy-ua-ask: "+id, cmd)
-			if g.interceptor != nil {
+			if g.interceptor == nil {
+				g.record(ev.ToolName, "allow", "hardpolicy-ua-ask (no interceptor, auto-allowed): "+id, cmd)
+			} else {
 				if ctx.Err() != nil {
 					return g.block(ev.ToolName, systemBlockMessage("工作已取消，平台安全管控阻止执行"), "")
 				}
