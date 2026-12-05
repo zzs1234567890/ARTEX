@@ -76,7 +76,32 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.enableToolInIntercept(req.Key)
 	writeJSON(w, 200, map[string]any{"key": req.Key})
+}
+
+// enableToolInIntercept merges a newly created custom tool into the
+// intercept-enabled tool set (settings key intercept_enabled_tools) so the
+// rule layer (tool_input deny/ask, e.g. the honeypot PS variants) applies to
+// it. Without this a custom tool bypasses rule matching entirely — outbound
+// EgressDenyCheck still covers its traffic, but per-tool rule actions do not.
+// Best-effort: a failure is logged and creation still succeeds.
+func (s *Server) enableToolInIntercept(key string) {
+	tools, err := s.m.interceptor.GetEnabledTools()
+	if err != nil {
+		log.Printf("[security] 自定义工具 %s 并入拦截名单失败(读取): %v", key, err)
+		return
+	}
+	for _, t := range tools {
+		if t == key {
+			return
+		}
+	}
+	if err := s.m.interceptor.SetEnabledTools(append(tools, key)); err != nil {
+		log.Printf("[security] 自定义工具 %s 并入拦截名单失败(写入): %v", key, err)
+		return
+	}
+	log.Printf("[security] 自定义工具 %s 已并入拦截规则名单", key)
 }
 
 func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {

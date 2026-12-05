@@ -216,6 +216,7 @@ func (s *Server) toolCreateCustomTool() actool.CoreTool {
 			if err := s.m.pg.CreateCustomTool(toDBTool(a)); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			s.enableToolInIntercept(a.Key)
 			return actool.Text("custom tool created: " + a.Key), nil
 		})
 }
