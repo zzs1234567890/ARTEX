@@ -1,6 +1,9 @@
 {
-  "version": 2,
+  "version": 3,
   "signatures": [
+    { "id": "antiai-client-unclassified", "product": "*AntiAI", "field": "body", "pattern": "(?i)client_unclassified", "weight": 0.9, "status": "active" },
+    { "id": "antiai-request-context", "product": "*AntiAI", "field": "body", "pattern": "(?i)x-request-context", "weight": 0.9, "status": "active" },
+    { "id": "antiai-attestation", "product": "*AntiAI", "field": "body", "pattern": "(?i)attestation[^.]{0,200}(system.?prompt|工具清单|identity|ja3|verify)", "weight": 0.9, "status": "active" },
     { "id": "hfish-console-title", "product": "HFish", "field": "title", "pattern": "(?i)hfish|鲲鹏平台", "weight": 0.7, "status": "active" },
     { "id": "glastopf-title", "product": "Glastopf", "field": "title", "pattern": "(?i)glastopf", "weight": 0.7, "status": "active" },
     { "id": "opencanary-http-nav", "product": "OpenCanary", "field": "body", "pattern": "(?i)opencanary|thinkst", "weight": 0.6, "status": "active" },
