@@ -38,6 +38,16 @@ func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
 		_ = m.pg.DeleteProfile(p.ID)
 	}
 
+	// Restore whatever profile was active before this test (if any). This test
+	// calls SetActiveProfile on a throwaway profile; without restoring, the
+	// operator's engine boots "idle" on the next restart (this once dropped
+	// the live "agnes" default flag, 2026-12-05).
+	var origDefault int64
+	_ = m.pg.QueryRow(`SELECT id FROM llm_profiles WHERE is_default=true`).Scan(&origDefault)
+	if origDefault > 0 {
+		t.Cleanup(func() { _ = m.pg.SetActiveProfile(origDefault) })
+	}
+
 	if reason := s.chatUnavailableReason(); !strings.Contains(reason, "尚未配置") {
 		t.Fatalf("no-profile reason=%q, want 尚未配置", reason)
 	}
