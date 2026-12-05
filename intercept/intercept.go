@@ -527,6 +527,12 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 	if err != nil || len(rules) == 0 {
 		return Decision{}, false
 	}
+	// v8-E (F-05): compute decoded candidates once per call, only when a command
+	// tool is in play. [0] is always the raw input. Empty for non-command tools.
+	var decoded []string
+	if commandTool(toolName) {
+		decoded = MatchCandidates(input)
+	}
 	for _, r := range rules {
 		// v8-D (F-11): a broken regex can't tell what it would have matched.
 		// Fail-closed: within this rule's own target scope, ask a human instead
@@ -548,7 +554,19 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 				TimeoutAction:  r.TimeoutAction,
 			}, true
 		}
-		if ruleMatches(r, toolName, input) {
+		// v8-E (F-05): a tool_input rule also tests decoded forms so \u escapes /
+		// percent-encoding can't hide a forbidden command. Only command-class tools
+		// get the extra candidates — payload carriers keep raw-only matching.
+		matched := ruleMatches(r, toolName, input)
+		if !matched && r.MatchTarget == "tool_input" && len(decoded) > 1 {
+			for _, cand := range decoded[1:] { // [0] is the raw input, already tested
+				if ruleMatchSubject(r, cand) {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
 			msg := r.Message
 			if msg == "" {
 				msg = defaultMessage(r.Action, r.Name)
@@ -578,6 +596,12 @@ func ruleMatches(r compiledRule, toolName string, input []byte) bool {
 	default:
 		return false
 	}
+	return ruleMatchSubject(r, subject)
+}
+
+// ruleMatchSubject applies a rule's pattern to one already-selected subject.
+// Shared by the raw match and v8-E's decoded-candidate loop.
+func ruleMatchSubject(r compiledRule, subject string) bool {
 	if r.MatchType == "regex" {
 		return r.re != nil && r.re.MatchString(subject)
 	}
