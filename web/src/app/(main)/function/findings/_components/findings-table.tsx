@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 
 import { CopyButton } from "@/components/copy-button";
+import { EvidenceBadge } from "@/components/evidence-badge";
 import { Markdown } from "@/components/markdown";
 import { StatusBadge } from "@/components/status-badge";
 import {
@@ -213,7 +214,10 @@ export function FindingsTable({
                       <span className="truncate font-medium">{f.name || f.vulnclass || "未分类"}</span>
                     )}
                     <span className="truncate text-xs text-muted-foreground">{f.summary}</span>
-                    <Badge variant="outline">流量证据 {f.traffic_count ?? 0} 条</Badge>
+                    <div className="flex flex-wrap items-center gap-1">
+                      <Badge variant="outline">流量证据 {f.traffic_count ?? 0} 条</Badge>
+                      <EvidenceBadge level={f.evidence_level} />
+                    </div>
                   </div>
                 </TableCell>
                 <TableCell>
@@ -376,6 +380,7 @@ export function FindingsTable({
                       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                         <ShieldAlertIcon className="size-3.5" />
                         证据
+                        <EvidenceBadge level={f.evidence_level} />
                         {f.vulnclass && (
                           <span>
                             · 类型：

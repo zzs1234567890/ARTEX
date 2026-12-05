@@ -502,6 +502,7 @@ export interface Finding {
   status: FindingStatus;
   summary: string;
   evidence: string;
+  evidence_level?: string; // v7 证据分级:remote-confirmed | local-verified | self-claimed;缺省=旧数据未分级
   report?: string; // 详细报告(Markdown);仅详情接口返回,列表为空
   intent_id?: string;
   param_id?: string;

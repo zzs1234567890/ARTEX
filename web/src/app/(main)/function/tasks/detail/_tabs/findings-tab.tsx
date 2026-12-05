@@ -7,6 +7,7 @@ import Link from "next/link";
 import { ArrowDownIcon, ArrowUpIcon, ArrowUpRightIcon, ChevronRightIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { EvidenceBadge } from "@/components/evidence-badge";
 import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
@@ -70,6 +71,7 @@ function Row({
                   来源 #{f.source_task_id} · 只读
                 </Badge>
               )}
+              <EvidenceBadge level={f.evidence_level} />
             </div>
             <span className="truncate text-xs text-muted-foreground">{f.summary}</span>
           </div>

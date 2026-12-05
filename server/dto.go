@@ -475,8 +475,11 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		Status:    status,
 		Summary:   f.Summary,
 		Evidence:  f.Evidence,
-		Report:    f.Report,
-		TS:        rfc3339(f.CreatedAt),
+		// v7 证据分级:独立 findings 行同样透出 GradeEvidenceLevel 落库的等级,
+		// 否则 UI 列表(主路径)拿不到分级,徽标只对 node 路径生效。
+		EvidenceLevel: f.EvidenceLevel,
+		Report:        f.Report,
+		TS:            rfc3339(f.CreatedAt),
 	}
 	d.Assets = findingAssetDTOs(f.AssetIDs, assets)
 	if f.TaskID != nil {
