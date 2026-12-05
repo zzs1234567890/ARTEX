@@ -37,6 +37,57 @@ func (s *Server) wsResolve(rel string) (string, bool) {
 	return abs, true
 }
 
+// evalSymlinks is a seam for tests: on Windows creating a real symlink needs a
+// privilege the sandbox may not grant, so the boundary check is verified by
+// injecting the resolver rather than by touching the filesystem.
+var evalSymlinks = filepath.EvalSymlinks
+
+// pathWithin reports whether p is root itself or lives under it. Compared with
+// EqualFold so Windows drive-letter case differences don't cause false escapes.
+func pathWithin(root, p string) bool {
+	r := filepath.Clean(root)
+	c := filepath.Clean(p)
+	if strings.EqualFold(r, c) {
+		return true
+	}
+	prefix := r + string(os.PathSeparator)
+	return strings.HasPrefix(c, prefix) || (len(c) >= len(prefix) && strings.EqualFold(c[:len(prefix)], prefix))
+}
+
+// wsResolveChecked is wsResolve plus a symlink-boundary check for WRITE routes.
+// It resolves the deepest existing ancestor of abs via EvalSymlinks and requires
+// the real path to stay inside the real work dir. This stops a parent directory
+// (or the file itself) being swapped for a symlink that redirects a write outside
+// the workspace (F-07). Non-existing trailing components are fine — that's how
+// new files are created — as long as their existing parents resolve inside.
+// Read routes keep the lexical-only wsResolve (no behaviour change there).
+func (s *Server) wsResolveChecked(rel string) (string, bool) {
+	abs, ok := s.wsResolve(rel)
+	if !ok {
+		return "", false
+	}
+	base := filepath.Clean(s.m.dir)
+	realBase, err := evalSymlinks(base)
+	if err != nil {
+		return abs, true // root not created yet: keep legacy behaviour (MkdirAll creates it)
+	}
+	deepest := abs
+	for {
+		if resolved, e := evalSymlinks(deepest); e == nil {
+			if !pathWithin(realBase, resolved) {
+				return "", false
+			}
+			break
+		}
+		parent := filepath.Dir(deepest)
+		if parent == deepest || !pathWithin(base, parent) {
+			return "", false // walked above the workspace root without a verified ancestor
+		}
+		deepest = parent
+	}
+	return abs, true
+}
+
 // wsRel renders an absolute path back as a workspace-relative path (forward slashes).
 func (s *Server) wsRel(abs string) string {
 	base := filepath.Clean(s.m.dir)
@@ -143,7 +194,7 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	abs, ok := s.wsResolve(req.Path)
+	abs, ok := s.wsResolveChecked(req.Path)
 	if !ok || abs == filepath.Clean(s.m.dir) {
 		writeErr(w, 400, "非法路径")
 		return
@@ -172,7 +223,7 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	abs, ok := s.wsResolve(req.Path)
+	abs, ok := s.wsResolveChecked(req.Path)
 	if !ok || abs == filepath.Clean(s.m.dir) {
 		writeErr(w, 400, "非法路径")
 		return
@@ -187,7 +238,7 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 // DELETE /api/workspace/delete?path=<rel> — removes a file or a directory tree
 // (confined to the work dir; the root itself can't be deleted).
 func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
-	abs, ok := s.wsResolve(r.URL.Query().Get("path"))
+	abs, ok := s.wsResolveChecked(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "非法路径")
 		return
@@ -227,7 +278,7 @@ func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/workspace/upload?path=<dir> — multipart form field "file" (one or more).
 func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
-	dirAbs, ok := s.wsResolve(r.URL.Query().Get("path"))
+	dirAbs, ok := s.wsResolveChecked(r.URL.Query().Get("path"))
 	if !ok {
 		writeErr(w, 400, "非法路径")
 		return
@@ -252,7 +303,7 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 		if name == "" || name == "." || name == ".." {
 			continue
 		}
-		destAbs, okd := s.wsResolve(filepath.Join(s.wsRel(dirAbs), name))
+		destAbs, okd := s.wsResolveChecked(filepath.Join(s.wsRel(dirAbs), name))
 		if !okd {
 			continue
 		}

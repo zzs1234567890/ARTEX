@@ -73,6 +73,13 @@ const (
 	modelErrorRetries      = 2               // model_error 收场后额外重试的次数
 	modelErrorRetryBackoff = 3 * time.Second // 每次重试前的退避
 	workControlWaitTimeout = 30 * time.Second
+
+	// v8-F (F-08): bound planner steering so a runaway/misbehaving planner can't
+	// flood a worker's context. Per-intent (not per-task): a task may legitimately
+	// steer several running works in the same round, which must not be throttled.
+	maxSteerRunes    = 2000       // truncate a single message on rune boundaries (Chinese text)
+	maxSteerQueue    = 10         // per-intent pending queue; oldest dropped on overflow
+	minSteerInterval = time.Second // at most one accepted steer per intent per second
 )
 
 var errWorkControlConflict = errors.New("work control conflict")
@@ -132,8 +139,9 @@ type Engine struct {
 	// steerBox queues planner course-corrections for a running work (keyed by intent
 	// id). The worker's PreToolUse hook drains it before its next tool call and hands
 	// the message to the model (blocking that call) so it re-plans — no kill needed.
-	steerMu  sync.Mutex
-	steerBox map[int64][]string
+	steerMu   sync.Mutex
+	steerBox  map[int64][]string
+	steerLast map[int64]time.Time // last accepted steer per intent (rate limit)
 
 	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
 
@@ -390,7 +398,7 @@ func (e *Engine) touch(taskID string) { e.lastAct.Store(taskID, time.Now().Unix(
 func NewEngine(m *Manager) *Engine {
 	return &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
-		work: map[int64]*workExecution{}, steerBox: map[int64][]string{},
+		work: map[int64]*workExecution{}, steerBox: map[int64][]string{}, steerLast: map[int64]time.Time{},
 		runtimes: map[string]*taskRuntime{}}
 }
 
@@ -414,7 +422,8 @@ func (e *Engine) detachWork(intentID int64) (action string, complete func(error)
 	}
 	e.workMu.Unlock()
 	e.steerMu.Lock()
-	delete(e.steerBox, intentID) // drop any undelivered steering for a finished work
+	delete(e.steerBox, intentID)  // drop any undelivered steering for a finished work
+	delete(e.steerLast, intentID) // release the rate-limit slot for a finished work
 	e.steerMu.Unlock()
 	if run == nil {
 		return action, func(error) {}
@@ -492,8 +501,15 @@ func transitionIntentState(store *db.ExplorationStore, intentID int64, expected,
 // planner's steer_work tool). The worker delivers it before its next tool call and
 // re-plans — no kill. Errors if no work is currently running that intent.
 func (e *Engine) SteerWork(intentID int64, msg string) error {
-	if strings.TrimSpace(msg) == "" {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
 		return fmt.Errorf("纠偏消息不能为空")
+	}
+	// F-08: cap a single message on rune boundaries (Chinese text is the norm),
+	// so a runaway planner can't inflate the worker's context without bound.
+	if r := []rune(msg); len(r) > maxSteerRunes {
+		log.Printf("[steer %d] 纠偏消息超长(%d runes)，截断到 %d", intentID, len(r), maxSteerRunes)
+		msg = string(r[:maxSteerRunes])
 	}
 	e.workMu.Lock()
 	running := e.work[intentID] != nil
@@ -502,8 +518,17 @@ func (e *Engine) SteerWork(intentID int64, msg string) error {
 		return fmt.Errorf("意图 %d 当前没有运行中的 work（可能已结束或未被领取）", intentID)
 	}
 	e.steerMu.Lock()
-	e.steerBox[intentID] = append(e.steerBox[intentID], msg)
-	e.steerMu.Unlock()
+	defer e.steerMu.Unlock()
+	now := time.Now()
+	if last, ok := e.steerLast[intentID]; ok && now.Sub(last) < minSteerInterval {
+		return fmt.Errorf("意图 %d 纠偏过于频繁（每个意图至少间隔 1 秒）", intentID)
+	}
+	q := append(e.steerBox[intentID], msg)
+	if len(q) > maxSteerQueue {
+		q = q[len(q)-maxSteerQueue:] // overflow: keep the freshest corrections
+	}
+	e.steerBox[intentID] = q
+	e.steerLast[intentID] = now
 	return nil
 }
 
