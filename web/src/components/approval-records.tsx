@@ -833,8 +833,13 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
             <SelectContent>
               <SelectGroup>
                 <SelectItem value="all">全部来源</SelectItem>
-                <SelectItem value="model">模型判定</SelectItem>
                 <SelectItem value="rule">规则判定</SelectItem>
+                <SelectItem value="judge">模型判定</SelectItem>
+                <SelectItem value="model">模型判定（旧）</SelectItem>
+                <SelectItem value="human">人工审批</SelectItem>
+                <SelectItem value="timeout">超时策略</SelectItem>
+                <SelectItem value="baseline">基线判定</SelectItem>
+                <SelectItem value="platform-tool">平台工具</SelectItem>
                 <SelectItem value="unknown">来源未知</SelectItem>
               </SelectGroup>
             </SelectContent>

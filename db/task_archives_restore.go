@@ -672,6 +672,12 @@ func restoreInterceptRows(tx *sql.Tx, raw json.RawMessage) error {
 		return err
 	}
 	for _, row := range rows {
+		// v8-H: archived rows keep their original position but their hash cannot be
+		// re-validated against the live chain (prev may point at a hash no longer
+		// present). Clear both so VerifyInterceptChain treats them as legacy and
+		// newly written rows resume the chain from the last live hashed row.
+		row["prev_hash"] = ""
+		row["row_hash"] = ""
 		// Archives predating approval snapshots lack this NOT NULL column.
 		if source, _ := row["decision_source"].(string); source == "" {
 			source = "unknown"

@@ -1078,6 +1078,11 @@ ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS audit JSONB;
 ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS decision_source TEXT NOT NULL DEFAULT '';
 UPDATE intercept_pending SET decision_source=CASE WHEN rule_id IS NOT NULL THEN 'rule'
  WHEN reason LIKE '[模型]%' THEN 'model' ELSE 'unknown' END WHERE decision_source='';
+-- v8-H: 审计哈希链。prev_hash/row_hash 只覆盖插入时不可变字段；
+-- status/decision_source/audit 后续会变，不纳入哈希，避免正常决策误判为篡改。
+-- 旧行/归档恢复行两列为空串 → 校验时跳过（legacy），新写入行自动起链。
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS prev_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS row_hash  TEXT NOT NULL DEFAULT '';
 
 -- =====================================================================
 -- L. 漏洞发现持久化

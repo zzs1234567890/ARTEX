@@ -127,12 +127,33 @@ func (d *DB) CreateInterceptPending(ruleID, convID int64, taskID, agentName, too
 	if ruleID != 0 {
 		ruleIDPtr = &ruleID
 	}
+	// v8-H: serialize chain-tail reads with INSERT so concurrent audits never fork.
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, interceptChainLockKey); err != nil {
+		return 0, err
+	}
 	var id int64
-	err := d.QueryRow(`
+	var createdAt time.Time
+	var storedRaw []byte
+	err = tx.QueryRow(`
 INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, reason, decision_source, audit)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, reason, interceptSource(ruleID, reason), firstAudit(audits)).Scan(&id)
-	return id, err
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id, created_at, tool_input`,
+		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, reason, interceptSource(ruleID, reason), firstAudit(audits)).Scan(&id, &createdAt, &storedRaw)
+	if err != nil {
+		return 0, err
+	}
+	if err := stampInterceptHash(tx, id, ruleIDPtr, convIDPtr, taskIDPtr,
+		agentName, toolName, json.RawMessage(storedRaw), reason, createdAt); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 // DecideInterceptPending updates a pending record's status (allowed/denied/timeout).
@@ -163,12 +184,33 @@ func (d *DB) CreateDecidedIntercept(ruleID, convID int64, taskID, agentName, too
 	if ruleID != 0 {
 		ruleIDPtr = &ruleID
 	}
+	// v8-H: same chain transaction as CreateInterceptPending.
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, interceptChainLockKey); err != nil {
+		return 0, err
+	}
 	var id int64
-	err := d.QueryRow(`
+	var createdAt time.Time
+	var storedRaw []byte
+	err = tx.QueryRow(`
 INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, decision_source, audit)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), $9, $10) RETURNING id`,
-		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, status, reason, interceptSource(ruleID, reason), firstAudit(audits)).Scan(&id)
-	return id, err
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), $9, $10) RETURNING id, created_at, tool_input`,
+		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, status, reason, interceptSource(ruleID, reason), firstAudit(audits)).Scan(&id, &createdAt, &storedRaw)
+	if err != nil {
+		return 0, err
+	}
+	if err := stampInterceptHash(tx, id, ruleIDPtr, convIDPtr, taskIDPtr,
+		agentName, toolName, json.RawMessage(storedRaw), reason, createdAt); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 const interceptPendingCols = `id, rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, created_at, decision_source`

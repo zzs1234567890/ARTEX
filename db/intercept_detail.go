@@ -84,11 +84,18 @@ func (d *DB) ResolveIntercept(id int64, status, action, reason string) (bool, er
 	if err != nil {
 		return false, err
 	}
+	// v8-H: 人工决策/超时回填 decision_source，区分「规则拦」还是「人批」。
+	// 该列不在哈希覆盖范围内（会随决策变化），故不影响链校验。
+	decidedSource := SourceHuman
+	if status == "timeout" {
+		decidedSource = SourceTimeout
+	}
 	r, err := d.Exec(`UPDATE intercept_pending SET status=$2, decided_at=NOW(),
+		decision_source=$5,
 		audit=CASE WHEN audit IS NULL THEN NULL ELSE audit || $3::jsonb ||
         CASE WHEN $4='allow' AND audit->>'correlation' IS DISTINCT FROM 'exact'
         THEN '{"execution_status":"unknown"}'::jsonb ELSE '{}'::jsonb END END
-        WHERE id=$1 AND status='pending'`, id, status, patch, action)
+        WHERE id=$1 AND status='pending'`, id, status, patch, action, decidedSource)
 	if err != nil {
 		return false, err
 	}
