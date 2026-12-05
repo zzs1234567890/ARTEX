@@ -172,3 +172,32 @@ func TestV9AuditCarriesKillRoute(t *testing.T) {
 		t.Fatalf("audit input is not valid JSON: %v", err)
 	}
 }
+
+// TestV9DoHDenyTaskScoped verifies the v9-A3-3 built-in DoH deny (§36.4): a
+// known DoH endpoint is blocked in BOTH paths (task-scoped and global) in
+// enforce mode even though the deny list is not part of any allowlist, and
+// degrades to no-op in off mode.
+func TestV9DoHDenyTaskScoped(t *testing.T) {
+	st, pg := testEgressAllowState(t)
+	_ = pg
+	st.policy.Store(egressallow.New(egressallow.ModeEnforce, "pypi.org,dns.google-host.example"))
+	defer st.policy.Store(nil)
+
+	// Task-scoped path: DoH deny outranks the task allowlist.
+	if d := st.checkTask(42, "dns.google"); !d.Blocked {
+		t.Fatalf("dns.google must be blocked in task scope (built-in DoH deny), got %+v", d)
+	}
+	// Global path: subdomain of a listed apex.
+	if d := st.checkWithAssetFallback("mozilla.cloudflare-dns.com"); !d.Blocked {
+		t.Fatalf("mozilla.cloudflare-dns.com must be blocked on global path, got %+v", d)
+	}
+	// Sanity: non-DoH host still follows the normal allowlist verdict.
+	if d := st.checkTask(42, "pypi.org"); !d.Allowed {
+		t.Fatalf("pypi.org must stay allowed, got %+v", d)
+	}
+	// Off mode: DoH check no-ops entirely.
+	st.policy.Store(egressallow.New(egressallow.ModeOff, "pypi.org"))
+	if d := st.checkTask(42, "dns.google"); d.Blocked {
+		t.Fatalf("off mode must not block DoH, got %+v", d)
+	}
+}

@@ -87,6 +87,38 @@ func (e *egressAllowState) rebuildEgressAllow() {
 	log.Printf("[v9-A] egress allowlist rebuilt: mode=%s tool_hosts=%q asset_hosts=%d", mode, toolHosts, len(assetHosts))
 }
 
+// currentMode reports the mode of the active policy snapshot (off if none).
+func (e *egressAllowState) currentMode() egressallow.Mode {
+	if e == nil {
+		return egressallow.ModeOff
+	}
+	if p := e.policy.Load(); p != nil {
+		return p.GetMode()
+	}
+	return egressallow.ModeOff
+}
+
+// dohVerdict is the v9-A3-3 built-in DoH/DoQ deny (§36.4): a known DoH endpoint
+// is denied EVEN IF the allowlist would admit it — the deny list is internal
+// and non-configurable, closing the "talk DoH straight to bypass the system
+// resolver / MITM proxy" evasion lane. Mode-respecting: enforce blocks,
+// observe alerts (baseline shows whether legit tasks touch DoH before we cut),
+// off no-ops. Returns (decision, true) when this host IS a DoH endpoint.
+func (e *egressAllowState) dohVerdict(host string) (egressallow.Decision, bool) {
+	mode := e.currentMode()
+	if mode == egressallow.ModeOff || !egressallow.IsDoHEndpoint(host) {
+		return egressallow.Decision{}, false
+	}
+	d := egressallow.Decision{Mode: mode, Host: host,
+		Reason: "内置 DoH/DoQ 端点拒绝（绕过系统 resolver 的高危通道）"}
+	if mode == egressallow.ModeEnforce {
+		d.Blocked = true
+	} else {
+		d.Observed = true
+	}
+	return d, true
+}
+
 // check evaluates host against the current policy. Returns the decision; the
 // caller decides what to do with observe (log/audit, don't block) vs enforce
 // (block + circuit breaker).
@@ -112,6 +144,14 @@ func (e *egressAllowState) check(host string) egressallow.Decision {
 func (e *egressAllowState) checkTask(taskID int64, host string) egressallow.Decision {
 	if e == nil || taskID <= 0 {
 		return e.checkWithAssetFallback(host)
+	}
+	// v9-A3-3: built-in DoH deny outranks every allowlist entry, task-scoped
+	// included — an allowlist must never re-open the DoH evasion lane.
+	if d, hit := e.dohVerdict(host); hit {
+		if (d.Observed || d.Blocked) && e.onViolation != nil {
+			e.onViolation(host, d.Mode, taskID)
+		}
+		return d
 	}
 	p := e.taskPolicyFor(taskID)
 	if p == nil {
@@ -202,6 +242,13 @@ func (e *egressAllowState) taskPolicyFor(taskID int64) *egressallow.Policy {
 // every tool call in a pentest loop; negatives are NOT cached (a just-added
 // asset must take effect at once).
 func (e *egressAllowState) checkWithAssetFallback(host string) egressallow.Decision {
+	// v9-A3-3: built-in DoH deny on the global path too (chat / MCP / system).
+	if d, hit := e.dohVerdict(host); hit {
+		if (d.Observed || d.Blocked) && e.onViolation != nil {
+			e.onViolation(host, d.Mode, 0)
+		}
+		return d
+	}
 	d := e.check(host)
 	if d.Allowed || d.Mode == egressallow.ModeOff || e.assets == nil {
 		return d
@@ -329,6 +376,60 @@ func (r *v9AllowRecoder) fire(host string, mode egressallow.Mode, taskID int64) 
 	}
 }
 
+// v9TunnelFire records a v9-A3-3 DNS-tunnel signature hit (§36.4). observe
+// mode only audits + logs (observe-first discipline); enforce mode returns
+// true so the caller rejects the script. Throttled per task+signature so a
+// tunnel retry loop cannot flood the audit chain.
+func (e *egressAllowState) v9TunnelFire(taskID int64, sigs []string, toolName string) bool {
+	mode := e.currentMode()
+	if mode != egressallow.ModeObserve && mode != egressallow.ModeEnforce {
+		return false
+	}
+	now := time.Now()
+	key := strconv.FormatInt(taskID, 10) + "|" + strings.Join(sigs, ",")
+	e.assetMu.Lock()
+	if exp, ok := e.assetOK["tunnel|"+key]; ok && now.Before(exp) {
+		e.assetMu.Unlock()
+		return mode == egressallow.ModeEnforce
+	}
+	if e.assetOK == nil {
+		e.assetOK = map[string]time.Time{}
+	}
+	e.assetOK["tunnel|"+key] = now.Add(v9AllowThrottle)
+	e.assetMu.Unlock()
+
+	switch mode {
+	case egressallow.ModeEnforce:
+		log.Printf("[v9-A3-3][ENFORCE] 脚本命中 DNS 隧道签名 %v（任务 #%d），拒绝执行", sigs, taskID)
+	default:
+		log.Printf("[v9-A3-3][observe] 脚本命中 DNS 隧道签名 %v（任务 #%d，工具 %s，仅告警）", sigs, taskID, toolName)
+	}
+	// Audit row: same v8-H chain as the host gate (append-only, source=baseline).
+	if e.pg != nil {
+		taskIDStr := ""
+		if taskID > 0 {
+			taskIDStr = strconv.FormatInt(taskID, 10)
+		}
+		input := []byte(`{"signatures":[`)
+		for i, sig := range sigs {
+			if i > 0 {
+				input = append(input, ',')
+			}
+			input = append(input, '"')
+			input = append(input, sig...)
+			input = append(input, '"')
+		}
+		input = append(input, []byte(`],"mode":"`+string(mode)+`","kill_route":"`+egressKillRoute(taskID)+`"}`)...)
+		reason := "v9-A3-3 dns tunnel signature (" + string(mode) + "): " + strings.Join(sigs, ",")
+		if id, err := e.pg.CreateDecidedIntercept(0, 0, taskIDStr, "egress-allow", "v9_egress_dns_tunnel", input, "denied", reason); err != nil {
+			log.Printf("[v9-A3-3] audit write failed: %v", err)
+		} else if _, uerr := e.pg.Exec(`UPDATE intercept_pending SET decision_source='baseline' WHERE id=$1`, id); uerr != nil {
+			log.Printf("[v9-A3-3] audit source stamp failed: %v", uerr)
+		}
+	}
+	return mode == egressallow.ModeEnforce
+}
+
 // gateHosts checks every host against the v9-A gate. Task attribution comes
 // from ctx RunInfo (§36.2): task runs get the task-scoped allowlist, everything
 // else falls back to the global path. Returns (blocked, reason). Callers block
@@ -352,9 +453,24 @@ func (s *Server) gateHosts(ctx context.Context, hosts []string, toolName string)
 }
 
 // gateCode extracts network-literal hosts from a script and runs the gate.
-// Used by the script tool — the primary reverse-shell egress path.
+// Used by the script tool — the primary reverse-shell egress path. It also
+// runs the v9-A3-3 DNS-tunnel signature scan: a signature hit audits the
+// script (observe: alert only; enforce: reject execution).
 func (s *Server) gateCode(ctx context.Context, code, toolName string) (bool, string) {
-	return s.gateHosts(ctx, egressallow.ExtractHosts(code), toolName)
+	if blocked, reason := s.gateHosts(ctx, egressallow.ExtractHosts(code), toolName); blocked {
+		return true, reason
+	}
+	sigs := egressallow.DetectTunnelSignatures(code)
+	if len(sigs) > 0 {
+		taskID := int64(0)
+		if ctx != nil {
+			taskID = agent.RunInfoFrom(ctx).TaskID
+		}
+		if s.m.egressAllow.v9TunnelFire(taskID, sigs, toolName) {
+			return true, "egress allowlist: 脚本命中 DNS 隧道签名（" + strings.Join(sigs, ",") + "），已拒绝执行（enforce）"
+		}
+	}
+	return false, ""
 }
 
 // getEgressViolations aggregates v9-A gate hits from intercept_pending for the
