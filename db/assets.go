@@ -1440,6 +1440,69 @@ LIMIT $2`, minScore, limit)
 	return out, rows.Err()
 }
 
+// TarpitMarkScore is the honeypot_score floor a tarpit trip stamps onto the
+// matched assets (v6 §29.3): above the mark threshold (planner list + UI badge)
+// but below the block threshold — a tarpit trip alone never hard-blocks the
+// asset gate, it only turns the planner's attention.
+const TarpitMarkScore = 0.5
+
+// MarkTarpitFlag stamps every asset whose domain or ip matches host with
+// extra.tarpit_flag=true, a tarpit evidence entry, and honeypot_score lifted to
+// at least TarpitMarkScore — so the asset flows into the existing honeypot
+// channels (planner overview, UI badge) without any new plumbing. Best-effort
+// matching (exact domain/ip only; sibling subdomains are deliberately not
+// stamped). Returns the number of assets stamped.
+func (s *AssetStore) MarkTarpitFlag(host string) (int, error) {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "" || host == "." {
+		return 0, nil
+	}
+	rows, err := s.db.Query(`SELECT id, COALESCE(extra,'{}'::jsonb) FROM assets WHERE domain = $1 OR ip = $1`, host)
+	if err != nil {
+		return 0, err
+	}
+	type pending struct {
+		id    int64
+		score float64
+		evid  []any
+	}
+	var stamps []pending
+	for rows.Next() {
+		var id int64
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		p := pending{id: id, score: TarpitMarkScore}
+		var extra map[string]any
+		if json.Unmarshal(raw, &extra) == nil {
+			if v, ok := extra["honeypot_score"].(float64); ok && v > p.score {
+				p.score = v
+			}
+			if arr, ok := extra["honeypot_evidence"].([]any); ok {
+				p.evid = arr
+			}
+		}
+		stamps = append(stamps, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	for _, p := range stamps {
+		p.evid = append(p.evid, fmt.Sprintf("tarpit: outbound request quota exceeded (%s)", host))
+		if err := s.MergeExtra(p.id, map[string]any{
+			"tarpit_flag":       true,
+			"honeypot_score":    p.score,
+			"honeypot_evidence": p.evid,
+		}); err != nil {
+			return len(stamps), err
+		}
+	}
+	return len(stamps), nil
+}
+
 // DeleteByCompanyID hard-deletes all assets belonging to a company. Returns rows deleted.
 func (s *AssetStore) DeleteByCompanyID(companyID int64) (int64, error) {
 	res, err := s.db.Exec(`DELETE FROM assets WHERE company_id = $1`, companyID)

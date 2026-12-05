@@ -259,6 +259,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	// 出口违规熔断（反蜜罐 P0 阶段 3）：记录代理阻断 deny 名单请求后全量暂停运行任务。
 	s.m.SetEgressViolationHandler(s.pauseAllOnEgressViolation)
+	// tarpit 抓取熔断（反蜜罐 v6 §29.3）：host 请求超配额后 403 并打标资产（不 pause）。
+	s.m.SetTarpitTripHandler(s.onTarpitTrip)
 	// 进程内直连出口同样过 deny 名单（反蜜罐 P0 §6.5）：远程 MCP 客户端与自定义
 	// http 工具不经过 MITM 代理，须显式接入同一份名单，命中并计入熔断。
 	mcphttp.EgressDenyCheck = func(host string) error {
@@ -3346,6 +3348,12 @@ func (s *Server) settingsPayload() map[string]any {
 		// 的目标请求在记录代理层本地 403，且每次违规自动暂停全部运行中任务。
 		"egress_deny_enabled": egressDenyEnabled,
 		"egress_deny_hosts":   egressDenyHosts,
+		// 反 AI 蜜罐出口防线（反蜜罐 v6 §29.2/§29.3）。内容级密钥拦截默认开：
+		// 外发 query/body 命中密钥形态 → 403 + 全任务暂停（宁可误停）。tarpit 每
+		// host 请求配额默认 300：超限后该 host 后续请求 403 并打标资产（不 pause）。
+		"egress_content_deny_enabled": s.m.pg.GetBool(settingEgressContentDeny, true),
+		"tarpit_enabled":              s.m.pg.GetBool(settingTarpitEnabled, true),
+		"tarpit_max_req_per_host":     s.m.TarpitLimitSetting(),
 		// 任务 token 预算（反蜜罐 P0 阶段 3）：单任务累计 input+output 上限（cache
 		// 不计）。默认 100 万；0=关闭。耗尽后执行类工具停用、写回类保留（软收尾）。
 		// 每 run 开始读取，下一次 run 生效。
@@ -3408,6 +3416,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// 或 CIDR；enabled=false 时仅可观测不阻断。改动即时生效，无需重启。
 		EgressDenyEnabled *bool   `json:"egress_deny_enabled"`
 		EgressDenyHosts   *string `json:"egress_deny_hosts"`
+		// 反 AI 蜜罐出口防线（反蜜罐 v6 §29.2/§29.3）。改动即时生效，无需重启。
+		EgressContentDenyEnabled *bool `json:"egress_content_deny_enabled"`
+		TarpitEnabled            *bool `json:"tarpit_enabled"`
+		TarpitMaxReqPerHost      *int  `json:"tarpit_max_req_per_host"`
 		// 任务 token 预算（反蜜罐 P0 阶段 3）。0=关闭；>0=单任务累计 input+output
 		// 上限。每次 run 开始读取，下一次 run 生效（无需热更钩子）。
 		MaxTaskTokens *int `json:"max_task_tokens"`
@@ -3531,6 +3543,33 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.m.applyEgressDenySettings()
+	}
+	// 反 AI 蜜罐出口防线（反蜜罐 v6 §29.2/§29.3）：内容级密钥拦截 + tarpit 配额，
+	// 与 deny 名单同款即时生效。
+	if req.EgressContentDenyEnabled != nil {
+		if err := s.m.pg.SetBool(settingEgressContentDeny, *req.EgressContentDenyEnabled); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.TarpitEnabled != nil {
+		if err := s.m.pg.SetBool(settingTarpitEnabled, *req.TarpitEnabled); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.TarpitMaxReqPerHost != nil {
+		if *req.TarpitMaxReqPerHost <= 0 {
+			writeErr(w, 400, "tarpit_max_req_per_host 必须为正整数")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingTarpitMaxReq, strconv.Itoa(*req.TarpitMaxReqPerHost)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.EgressContentDenyEnabled != nil || req.TarpitEnabled != nil || req.TarpitMaxReqPerHost != nil {
+		s.m.applyAntiaiEgressSettings()
 	}
 	if req.MaxTaskTokens != nil {
 		if *req.MaxTaskTokens < 0 {

@@ -32,6 +32,25 @@ func (s *Server) pauseAllOnEgressViolation(host string) {
 	}
 }
 
+// onTarpitTrip is the v6 tarpit-quota callback (反蜜罐规划 v6 §29.3): a host
+// exceeded its per-host request quota and further requests to it now 403.
+// Deliberately NO pause — being trapped is not being harvested; the worker
+// should steer away on its own. The handler lifts matching assets above the
+// mark threshold (extra.tarpit_flag + evidence, db.MarkTarpitFlag) so the
+// planner sees them in the honeypot_assets overview next round.
+func (s *Server) onTarpitTrip(host string) {
+	log.Printf("[security] tarpit 熔断：host %s 外发请求超配额，后续请求本地 403；资产打标供规划者转向", host)
+	as := s.m.Assets()
+	if as == nil {
+		return
+	}
+	if n, err := as.MarkTarpitFlag(host); err != nil {
+		log.Printf("[security] tarpit 打标 %s 失败: %v", host, err)
+	} else if n > 0 {
+		log.Printf("[security] tarpit 打标完成：host %s 命中 %d 条资产", host, n)
+	}
+}
+
 type taskControlResult struct {
 	ID     string `json:"id"`
 	Paused bool   `json:"paused"`

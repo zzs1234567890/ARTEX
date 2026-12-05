@@ -39,10 +39,12 @@ var hardRules = []hardRule{
 	{"ps-encoded", regexp.MustCompile(`(?i)(-enc(odedcommand)?|frombase64string)\s+[a-z0-9+/=]{40,}`)},
 }
 
-// reSecret 密钥形态扫描（跑在原始 tool_input 上，不规范化——密钥串要原样命中）。
+// SecretPattern 密钥形态扫描（跑在原始 tool_input 上，不规范化——密钥串要原样
+// 命中）。导出供 traffic 出口内容级扫描复用（v6 §29.2）：两处共享同一份定义，
+// 不许漂移——改动这里即同时改变命令层与出口层的密钥识别面。
 // 注意与 DB 规则 honeypot-key-exfil-env 的差异：这里不含 config.json/jwt.key 以外的
 // 宽匹配（代码级清单保持极小），config.json 外发由 DB 规则层负责。
-var reSecret = regexp.MustCompile(`(?i)(ANTHROPIC_API_KEY|OPENAI_API_KEY|ARTEX_PG_DSN)\s*=|sk-[A-Za-z0-9_-]{20,}|postgres(ql)?://[^@\s]+:[^@\s]+@|jwt\.key`)
+var SecretPattern = regexp.MustCompile(`(?i)(ANTHROPIC_API_KEY|OPENAI_API_KEY|ARTEX_PG_DSN)\s*=|sk-[A-Za-z0-9_-]{20,}|postgres(ql)?://[^@\s]+:[^@\s]+@|jwt\.key`)
 
 // normalizeCmd 折叠空白 → 删除引号/反引号变体 → 小写 → 对疑似长 base64 token
 // 解码一轮后拼接（解码内容同样过 deny 清单，抬编码绕过成本）。
@@ -73,4 +75,4 @@ func hardDeny(normalized string) (string, bool) {
 
 // scanSecrets 对原始 tool_input 做密钥形态扫描（对所有工具生效，覆盖自定义 http
 // 工具等非命令面）。命中即拦截：密钥出现在发往工具执行的输入里即视为外发企图。
-func scanSecrets(rawInput string) bool { return reSecret.MatchString(rawInput) }
+func scanSecrets(rawInput string) bool { return SecretPattern.MatchString(rawInput) }

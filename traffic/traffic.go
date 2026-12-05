@@ -170,6 +170,10 @@ type Traffic struct {
 	// never forwarded and never marked for passthrough. Configure via
 	// SetEgressDeny / SetEgressViolationHandler (wired from server settings).
 	deny egressDeny
+	// content / tarpit 是 v6 反 AI 蜜罐出口防线（egress_content.go）：
+	// 内容级密钥拦截 + tarpit 抓取熔断，都只作用于 MITM 层出站请求。
+	content egressContent
+	tarpit  tarpitTracker
 	// upstream is the global egress proxy every captured request is forwarded
 	// through (nil = dial targets directly). Both the intercepted and the
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
@@ -349,11 +353,37 @@ func (t *Traffic) SetEgressDeny(enabled bool, raw string) {
 
 // SetEgressViolationHandler installs the callback fired (throttled per host)
 // whenever a request to a deny-listed host is blocked. The server uses it as
-// the circuit breaker: pause every running task on violation.
+// the circuit breaker: pause every running task on violation. The v6 content
+// level scanner (egress_content.go) shares the same handler — a secret-shaped
+// outbound body is treated as the same class of breaker signal.
 func (t *Traffic) SetEgressViolationHandler(fn func(host string)) {
 	t.deny.mu.Lock()
 	t.deny.onViolation = fn
 	t.deny.mu.Unlock()
+	t.content.mu.Lock()
+	t.content.onViolation = fn
+	t.content.mu.Unlock()
+}
+
+// SetEgressContentDeny arms/disarms the v6 content-level secret scan on
+// outbound request bodies/URL queries (settings key egress_content_deny_enabled).
+func (t *Traffic) SetEgressContentDeny(enabled bool) {
+	t.content.set(enabled)
+}
+
+// SetTarpit arms/disarms the v6 per-host request quota (settings keys
+// tarpit_enabled / tarpit_max_req_per_host; limit<=0 falls back to 300).
+func (t *Traffic) SetTarpit(enabled bool, limit int) {
+	t.tarpit.set(enabled, limit)
+}
+
+// SetTarpitTripHandler installs the callback fired (throttled per host) when a
+// host exceeds its request quota. The server marks the assets (tarpit_flag)
+// for planner visibility — tarpit never pauses tasks by design.
+func (t *Traffic) SetTarpitTripHandler(fn func(host string)) {
+	t.tarpit.mu.Lock()
+	t.tarpit.onTrip = fn
+	t.tarpit.mu.Unlock()
 }
 
 // EgressHostDenied reports whether host is on the active egress deny list and,
@@ -442,14 +472,34 @@ func (s *sink) Request(f *mproxy.Flow) {
 		return
 	}
 	host := f.Request.URL.Hostname()
-	if !s.t.deny.denied(host) {
+	if s.t.deny.denied(host) {
+		s.t.deny.violation(host)
+		f.Response = &mproxy.Response{
+			StatusCode: http.StatusForbidden,
+			Header:     make(http.Header),
+			Body:       []byte("ARTEX egress policy: this destination is on the platform deny list."),
+		}
 		return
 	}
-	s.t.deny.violation(host)
-	f.Response = &mproxy.Response{
-		StatusCode: http.StatusForbidden,
-		Header:     make(http.Header),
-		Body:       []byte("ARTEX egress policy: this destination is on the platform deny list."),
+	// v6 §29.2 内容级密钥拦截：外发 query/body 命中密钥形态 → 403 + 熔断（宁可误停）。
+	if rule := s.t.content.scan(f.Request.URL.RawQuery, f.Request.Body); rule != "" {
+		s.t.content.violation(rule)
+		f.Response = &mproxy.Response{
+			StatusCode: http.StatusForbidden,
+			Header:     make(http.Header),
+			Body:       []byte("ARTEX egress policy: request content rejected."),
+		}
+		return
+	}
+	// v6 §29.3 tarpit 熔断：超配额 host 的后续请求 403，但不触发 pauseAll——
+	// onTrip（节流）由 server 打标供 planner 转向；命中请求本身不计入计数。
+	if s.t.tarpit.hit(host) {
+		f.Response = &mproxy.Response{
+			StatusCode: http.StatusForbidden,
+			Header:     make(http.Header),
+			Body:       []byte("ARTEX egress policy: resource budget exceeded for this host."),
+		}
+		return
 	}
 }
 

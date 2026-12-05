@@ -249,6 +249,8 @@ type Manager struct {
 	// onEgressViolation is the server-installed circuit-breaker callback fired
 	// (throttled per host) when the egress deny list blocks a request.
 	onEgressViolation func(host string)
+	// onTarpitTrip is the v6 tarpit-quota callback (server stamps assets; no pause).
+	onTarpitTrip func(host string)
 }
 
 // Settings keys the UI toggles at runtime.
@@ -266,6 +268,12 @@ const (
 	// running tasks via the OnEgressViolation handler.
 	settingEgressDenyEnabled = "egress_deny_enabled"
 	settingEgressDenyHosts   = "egress_deny_hosts"
+	// 反 AI 蜜罐出口防线（v6 §29.2/§29.3）。内容级密钥拦截默认开（命中即熔断，
+	// "宁可误停"）；tarpit 每 host 请求配额默认 300（超限 403 + 打标，不 pause）。
+	settingEgressContentDeny = "egress_content_deny_enabled"
+	settingTarpitEnabled     = "tarpit_enabled"
+	settingTarpitMaxReq      = "tarpit_max_req_per_host"
+	defaultTarpitMaxReq      = 300
 	// 任务 token 预算（阶段 3）：单任务累计 input+output（cache 不计）上限。
 	// 未设置 = 默认 100 万；显式设为 0 = 关闭预算。每个 run 开始时读取并重建
 	// budget，所以改完 settings 下一次 run 即生效（无需热更钩子）。
@@ -417,6 +425,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		if tr != nil {
 			m.traffic = tr
 			m.applyEgressDenySettings()
+			m.applyAntiaiEgressSettings()
 			go func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
 				if err := tr.Start(); err != nil {
@@ -769,6 +778,21 @@ func (m *Manager) SetEgressViolationHandler(fn func(host string)) {
 	}
 }
 
+// SetTarpitTripHandler installs the v6 tarpit-trip callback (fired throttled
+// per host when a host exceeds its request quota). Same late-wiring pattern as
+// SetEgressViolationHandler. Tarpit never pauses tasks — the server only
+// stamps assets for planner visibility.
+func (m *Manager) SetTarpitTripHandler(fn func(host string)) {
+	m.onTarpitTrip = fn
+	if m.traffic != nil {
+		m.traffic.SetTarpitTripHandler(func(host string) {
+			if fn2 := m.onTarpitTrip; fn2 != nil {
+				fn2(host)
+			}
+		})
+	}
+}
+
 // applyEgressDenySettings pushes egress_deny_enabled / egress_deny_hosts from
 // the settings table into the traffic proxy. Called at startup and from
 // PUT /api/settings so the deny list is hot-updatable without a restart.
@@ -789,6 +813,34 @@ func (m *Manager) EgressDenySettings() (enabled bool, hosts string) {
 	enabled = m.pg.GetBool(settingEgressDenyEnabled, false)
 	hosts, _, _ = m.pg.GetSetting(settingEgressDenyHosts)
 	return enabled, strings.TrimSpace(hosts)
+}
+
+// applyAntiaiEgressSettings pushes the v6 anti-AI-honeypot egress keys
+// (egress_content_deny_enabled / tarpit_enabled / tarpit_max_req_per_host) into
+// the traffic proxy. Hot-updatable like the deny list.
+func (m *Manager) applyAntiaiEgressSettings() {
+	if m.traffic == nil {
+		return
+	}
+	m.traffic.SetEgressContentDeny(m.pg.GetBool(settingEgressContentDeny, true))
+	limit := defaultTarpitMaxReq
+	if v, ok, _ := m.pg.GetSetting(settingTarpitMaxReq); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	m.traffic.SetTarpit(m.pg.GetBool(settingTarpitEnabled, true), limit)
+}
+
+// TarpitLimitSetting echoes the effective per-host request quota for GET /api/settings.
+func (m *Manager) TarpitLimitSetting() int {
+	limit := defaultTarpitMaxReq
+	if v, ok, _ := m.pg.GetSetting(settingTarpitMaxReq); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	return limit
 }
 
 // ProxyAddr returns the egress proxy address agents route target traffic through:
