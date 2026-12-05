@@ -241,3 +241,9 @@ d0ac27c9f1ff3c840d7ddc0e126be2bdfbe001693ae9d340cbf3c47a5900cc69
 - **审计增强**：`egressAuditInput` 落 `kill_route` + `task_id` 到 tool_input，violations API 可显示每个命中归属哪个任务、走哪条终止路径。
 - 验证：`TestV9EnforceKillRouting`、`TestV9AuditCarriesKillRoute`（纯函数，不污染 v8-H 链）+ 既有 v9 全绿；server 全量仅 6 个存量 Defender 文件锁失败（stash 对照过，非回归）。
 - 运行态：observe 基线重启计时（昨晚 23:53 断电打断，06:12 恢复）；SHA256 见 SHA256-v20.txt（f76953f79227adbe…）。
+
+## v21（0.3.15-antihoneypot.21）— v9-A3-3 DoH deny + DNS 隧道签名（§36 阶段 3）
+- **内置 DoH/DoQ 强制 deny**：20 个主流 DoH 端点（cloudflare-dns.com / dns.google / dns.quad9.net / doh.opendns.com / dns.adguard.com 等）硬编码在 `egressallow/dns.go`，**不可配置**（防误配放行）；子域后缀匹配，lookalike（notdns.google）不误伤。**即便命中 allowlist 也拒绝**——堵"脚本直连 DoH 绕过系统 resolver / MITM 代理"这条路。模式感知：enforce 拒、observe 告警（先看基线里有没有合法任务碰 DoH）、off 不生效。
+- **脚本 DNS 隧道签名检测**（gateCode 新增扫描）：`long-label`（单 DNS 标签 ≥40 字符，base32/hex 隧道块）、`txt-loop`（dnspython TXT 查询循环）、`txt-cli`（dig/nslookup TXT）、`resolve-fanout`（≥3 次 getaddrinfo/gethostbyname 枚举）。observe 落审计（v8-H 链，tool_name=v9_egress_dns_tunnel，task_id+kill_route 在 tool_input）；enforce 拒绝执行脚本。
+- 验证：`TestIsDoHEndpoint`（含 lookalike 负例）、`TestDetectTunnelSignatures`（4 签名 + 良性脚本负例）、`TestV9DoHDenyTaskScoped`（任务作用域/全局双路径 + off 降级）全绿。
+- 运行态：observe 继续；SHA256 见 SHA256-v21.txt（14166cb3a015d521…）。
