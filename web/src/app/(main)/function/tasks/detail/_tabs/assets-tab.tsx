@@ -18,6 +18,7 @@ import {
 import { toast } from "sonner";
 
 import { AssetDslSearch } from "@/components/asset-dsl-search";
+import { HoneyProbeButton } from "@/components/honey-probe-button";
 import { ScopeTextEditor } from "@/components/scope-text-editor";
 import {
   AlertDialog,
@@ -461,6 +462,14 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     </Button>
   );
 
+  // 操作列：蜜罐探测 + 移出。探测异步回流，完成后延迟刷新列表更新徽章。
+  const actionButtons = (asset: Asset) => (
+    <div className="flex items-center justify-end gap-1">
+      <HoneyProbeButton id={asset.id} onQueued={refresh} />
+      {removeButton(asset)}
+    </div>
+  );
+
   const commonCardProps = { loaded, onPage: setPage, onSize: setSize, page, size, total };
   const totalAll = TABS.reduce((sum, item) => sum + (counts[item.key] ?? 0), 0);
 
@@ -515,7 +524,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                 <TableCell>
                   <SourceCell asset={asset} />
                 </TableCell>
-                <TableCell className="w-16">{removeButton(asset)}</TableCell>
+                <TableCell className="w-20">{actionButtons(asset)}</TableCell>
               </TableRow>
             ))}
           </AssetCard>
@@ -541,7 +550,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                 <TableCell>
                   <SourceCell asset={asset} />
                 </TableCell>
-                <TableCell className="w-16">{removeButton(asset)}</TableCell>
+                <TableCell className="w-20">{actionButtons(asset)}</TableCell>
               </TableRow>
             ))}
           </AssetCard>
@@ -560,7 +569,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                 <TableCell>
                   <SourceCell asset={asset} />
                 </TableCell>
-                <TableCell className="w-16">{removeButton(asset)}</TableCell>
+                <TableCell className="w-20">{actionButtons(asset)}</TableCell>
               </TableRow>
             ))}
           </AssetCard>
@@ -582,7 +591,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                 <TableCell>
                   <SourceCell asset={asset} />
                 </TableCell>
-                <TableCell className="w-16">{removeButton(asset)}</TableCell>
+                <TableCell className="w-20">{actionButtons(asset)}</TableCell>
               </TableRow>
             ))}
           </AssetCard>
@@ -643,7 +652,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                   <TableCell>
                     <SourceCell asset={asset} />
                   </TableCell>
-                  <TableCell className="w-16">{removeButton(asset)}</TableCell>
+                  <TableCell className="w-20">{actionButtons(asset)}</TableCell>
                 </TableRow>
               );
             })}
@@ -672,7 +681,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                 <TableCell>
                   <SourceCell asset={asset} />
                 </TableCell>
-                <TableCell className="w-16">{removeButton(asset)}</TableCell>
+                <TableCell className="w-20">{actionButtons(asset)}</TableCell>
               </TableRow>
             ))}
           </AssetCard>

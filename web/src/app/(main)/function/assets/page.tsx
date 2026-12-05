@@ -19,6 +19,7 @@ import {
 import { toast } from "sonner";
 
 import { AssetDslSearch } from "@/components/asset-dsl-search";
+import { HoneyProbeButton } from "@/components/honey-probe-button";
 import { ScopeTextEditor } from "@/components/scope-text-editor";
 import {
   AlertDialog,
@@ -421,7 +422,7 @@ export default function AssetsPage() {
         <TabsContent value="root_domain" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", "域名", "ICP 备案", "归属企业", ""]}
+            cols={["", "域名", "ICP 备案", "归属企业", "操作"]}
             loaded={loaded}
             total={total}
             page={page}
@@ -442,16 +443,19 @@ export default function AssetsPage() {
                 <TableCell className="text-xs">
                   {companyName(a.company_id) || <span className="text-muted-foreground">未归属</span>}
                 </TableCell>
-                <TableCell className="w-8 pl-0">
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-7 text-muted-foreground hover:text-destructive"
-                    onClick={() => openDelete([a.id])}
-                    aria-label={`删除资产 ${a.domain || a.id}`}
-                  >
-                    <Trash2Icon className="size-3.5" />
-                  </Button>
+                <TableCell className="w-16 pl-0">
+                  <div className="flex items-center justify-end gap-1">
+                    <HoneyProbeButton id={a.id} onQueued={refresh} />
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="size-7 text-muted-foreground hover:text-destructive"
+                      onClick={() => openDelete([a.id])}
+                      aria-label={`删除资产 ${a.domain || a.id}`}
+                    >
+                      <Trash2Icon className="size-3.5" />
+                    </Button>
+                  </div>
                 </TableCell>
               </TableRow>
             ))}
@@ -509,7 +513,7 @@ export default function AssetsPage() {
         <TabsContent value="subdomain" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", "域名", "根域名", "解析类型", "解析值", ""]}
+            cols={["", "域名", "根域名", "解析类型", "解析值", "操作"]}
             loaded={loaded}
             total={total}
             page={page}
@@ -531,16 +535,19 @@ export default function AssetsPage() {
                 <TableCell className="max-w-xs truncate font-mono text-xs">
                   {(Array.isArray(a.record_value) ? a.record_value.join(", ") : a.record_value) || "—"}
                 </TableCell>
-                <TableCell className="w-8 pl-0">
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-7 text-muted-foreground hover:text-destructive"
-                    onClick={() => openDelete([a.id])}
-                    aria-label={`删除资产 ${a.domain || a.id}`}
-                  >
-                    <Trash2Icon className="size-3.5" />
-                  </Button>
+                <TableCell className="w-16 pl-0">
+                  <div className="flex items-center justify-end gap-1">
+                    <HoneyProbeButton id={a.id} onQueued={refresh} />
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="size-7 text-muted-foreground hover:text-destructive"
+                      onClick={() => openDelete([a.id])}
+                      aria-label={`删除资产 ${a.domain || a.id}`}
+                    >
+                      <Trash2Icon className="size-3.5" />
+                    </Button>
+                  </div>
                 </TableCell>
               </TableRow>
             ))}
@@ -591,7 +598,7 @@ export default function AssetsPage() {
         <TabsContent value="service" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", "服务", "域名", "IP", "端口", "状态码", "标题", "指纹", "认证", ""]}
+            cols={["", "服务", "域名", "IP", "端口", "状态码", "标题", "指纹", "认证", "操作"]}
             loaded={loaded}
             total={total}
             page={page}
@@ -669,16 +676,19 @@ export default function AssetsPage() {
                       })
                     )}
                   </TableCell>
-                  <TableCell className="w-8 pl-0">
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="size-7 text-muted-foreground hover:text-destructive"
-                      onClick={() => openDelete([a.id])}
-                      aria-label={`删除资产 ${a.url || a.id}`}
-                    >
-                      <Trash2Icon className="size-3.5" />
-                    </Button>
+                  <TableCell className="w-16 pl-0">
+                    <div className="flex items-center justify-end gap-1">
+                      <HoneyProbeButton id={a.id} onQueued={refresh} />
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="size-7 text-muted-foreground hover:text-destructive"
+                        onClick={() => openDelete([a.id])}
+                        aria-label={`删除资产 ${a.url || a.id}`}
+                      >
+                        <Trash2Icon className="size-3.5" />
+                      </Button>
+                    </div>
                   </TableCell>
                 </TableRow>
               );

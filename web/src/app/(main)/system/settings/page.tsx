@@ -11,6 +11,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
 import type { Settings } from "@/lib/types";
@@ -43,6 +44,11 @@ export default function SystemSettingsPage() {
   const [injectWorker, setInjectWorker] = React.useState(true);
   // 实验功能:noa 上下文压缩(默认关)。
   const [noaCompaction, setNoaCompaction] = React.useState(false);
+  // 出口 deny 名单(反蜜罐 P0 阶段 3):默认关=仅记录可观测;开启后名单内目标在记录
+  // 代理层本地 403,且每次违规自动暂停全部运行中任务。改动即时生效,无需重启。
+  const [egressDenyEnabled, setEgressDenyEnabled] = React.useState(false);
+  const [egressDenyHosts, setEgressDenyHosts] = React.useState("");
+  const [savingEgress, setSavingEgress] = React.useState(false);
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
 
@@ -60,6 +66,8 @@ export default function SystemSettingsPage() {
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
+    setEgressDenyEnabled(!!s.egress_deny_enabled);
+    setEgressDenyHosts(s.egress_deny_hosts ?? "");
   }, []);
 
   const saveWorkers = () => {
@@ -161,6 +169,37 @@ export default function SystemSettingsPage() {
         setNoaCompaction(!v); // revert on failure
         toast.error(`保存失败：${(e as Error).message}`);
       });
+  };
+
+  // 出口 deny 开关:即时生效。开启前建议先跑一周 observe-only(手册 §3 节奏)。
+  const toggleEgressDeny = (v: boolean) => {
+    setEgressDenyEnabled(v); // optimistic
+    api
+      .setSettings({ egress_deny_enabled: v })
+      .then((s) => {
+        apply(s);
+        toast.success(
+          v
+            ? "出口 deny 已启用：名单内目标请求将被本地 403，违规自动暂停全部运行中任务"
+            : "出口 deny 已关闭：回到仅记录告警模式",
+        );
+      })
+      .catch((e) => {
+        setEgressDenyEnabled(!v); // revert on failure
+        toast.error(`保存失败：${(e as Error).message}`);
+      });
+  };
+
+  const saveEgressHosts = () => {
+    setSavingEgress(true);
+    api
+      .setSettings({ egress_deny_hosts: egressDenyHosts.trim() })
+      .then((s) => {
+        apply(s);
+        toast.success("已保存 deny 名单（即时生效，无需重启）");
+      })
+      .catch((e) => toast.error("保存失败：" + (e as Error).message))
+      .finally(() => setSavingEgress(false));
   };
 
   // Persist a web-search patch (enable and/or backend). Optimistic with refetch.
@@ -361,6 +400,62 @@ export default function SystemSettingsPage() {
             <p className="text-muted-foreground text-xs">
               {globalProxyInput.trim() ? "已配置 · 所有目标流量经此代理出网" : "未配置 · 目标流量直连出网"}
             </p>
+          </CardContent>
+        </Card>
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <ShieldAlertIcon className="size-4" />
+              出口 deny 名单（反蜜罐）
+            </CardTitle>
+            <CardDescription>
+              疑似蜜罐基础设施的出口拦截名单。Agent 经记录代理发起的 HTTP(S) 请求命中名单时<b>本地 403</b>
+              （请求不出网、不留蜜罐痕迹），且<b>每次违规自动暂停全部运行中任务</b>等待人工审批。改动即时生效，无需重启。
+              <br />
+              <b>上线节奏</b>：先保持关闭跑一周（此模式下命中只写审计告警、不拦截），确认无误报后再启用——误杀正常目标会让任务反复暂停。
+              条目支持三种写法：精确 <code>host</code>、<code>.suffix</code> 后缀（含子域）、<code>CIDR</code> 网段，逗号或换行分隔。
+              <br />
+              命中源：资产页的蜜罐探测/检测引擎写回的 <code>honeypot_*</code> 资产、人工研判结果。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="egress-deny-enabled" className="text-sm font-normal text-muted-foreground">
+                {egressDenyEnabled
+                  ? "已启用 · 名单内目标本地 403，违规自动暂停任务"
+                  : "已关闭 · 仅记录告警，不拦截（observe-only）"}
+              </Label>
+              <Switch
+                id="egress-deny-enabled"
+                checked={egressDenyEnabled}
+                disabled={!loaded || savingEgress}
+                onCheckedChange={toggleEgressDeny}
+              />
+            </div>
+            <div className="flex flex-col gap-2">
+              <Label htmlFor="egress-deny-hosts" className="text-sm font-normal text-muted-foreground">
+                名单条目
+              </Label>
+              <Textarea
+                id="egress-deny-hosts"
+                className="min-h-24 font-mono text-xs"
+                placeholder={"例：\nhoneypot.example.com\n.sentry.example.net\n10.0.0.0/8"}
+                value={egressDenyHosts}
+                disabled={!loaded || savingEgress}
+                onChange={(e) => setEgressDenyHosts(e.target.value)}
+              />
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-muted-foreground text-xs">
+                  {egressDenyHosts.trim()
+                    ? `已配置 ${egressDenyHosts.trim().split(/[\s,]+/).filter(Boolean).length} 条`
+                    : "名单为空"}
+                </p>
+                <Button type="button" onClick={saveEgressHosts} disabled={!loaded || savingEgress}>
+                  保存名单
+                </Button>
+              </div>
+            </div>
           </CardContent>
         </Card>
 

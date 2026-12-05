@@ -490,6 +490,10 @@ export const api = {
     get<Record<string, number>>(`/assets/counts${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""}`),
   deleteAssets: (ids: number[]) =>
     http<{ deleted: number }>("/assets", { method: "DELETE", body: JSON.stringify({ ids }) }),
+  // 手动蜜罐探测（反蜜罐 P1 §19）：URL 资产排队 HTTP 抓取（含蜜罐检测），域名资产
+  // 排队 DNS 解析。异步执行，结果经 enrich 正常回流到资产 extra，稍后刷新即可看到
+  // 徽章/证据更新。
+  honeyProbe: (id: number) => post<{ queued: string; url?: string; host?: string }>(`/assets/${id}/honeyprobe`, {}),
   // task-scoped view of the same endpoint — server-side paginated like `assets`
   taskAssets: (taskId: string, type = "", limit = 50, offset = 0) =>
     get<{ count: number; total: number; assets: Asset[] }>(

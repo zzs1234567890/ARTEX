@@ -948,6 +948,11 @@ export interface Settings {
   notify_enabled?: boolean; // 推送总开关，默认开；用于维护期一键止血
   notify_public_base_url?: string; // 漏洞详情回链的外部访问地址；空=消息不带回链
   notify_digest_interval_min?: number; // 汇总模式周期（分钟），默认 30
+  // ---- 出口 deny 名单（反蜜罐）：记录代理层拦截匹配目标，违规自动暂停运行任务 ----
+  egress_deny_enabled?: boolean; // 默认关=仅记录可观测；开启后名单内目标本地 403
+  egress_deny_hosts?: string; // 逗号/空白分隔的 host、".后缀" 或 CIDR
+  // ---- 任务 token 预算（反蜜罐）：单任务累计 input+output 上限（cache 不计） ----
+  max_task_tokens?: number; // 默认 100 万；0=关闭。每 run 开始读取，下一次 run 生效
 }
 
 // ---- 漏洞 IM 推送 ----
