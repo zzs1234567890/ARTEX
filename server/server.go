@@ -3390,6 +3390,9 @@ func (s *Server) settingsPayload() map[string]any {
 		// 任务目标 host 自动从 assets 合并，不在此键里。
 		"egress_allow_mode":  v9AllowMode,
 		"egress_allow_hosts": v9AllowHosts,
+		// v9-A3-4 违规告警策略（§36.5）：enforce(默认)/always/off。告警内容与渠道见
+		// v9NotifyViolation；策略值在每次违规时现读，改完即时生效。
+		"egress_violation_notify": v9ViolationNotifyPolicy(s.m.pg),
 		// 反 AI 蜜罐出口防线（反蜜罐 v6 §29.2/§29.3）。内容级密钥拦截默认开：
 		// 外发 query/body 命中密钥形态 → 403 + 全任务暂停（宁可误停）。tarpit 每
 		// host 请求配额默认 300：超限后该 host 后续请求 403 并打标资产（不 pause）。
@@ -3466,6 +3469,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// v9-A 出站 allowlist（§35）。mode=off/observe/enforce；非法值 400。
 		EgressAllowMode  *string `json:"egress_allow_mode"`
 		EgressAllowHosts *string `json:"egress_allow_hosts"`
+		// v9-A3-4 违规告警策略（§36.5）。enforce/always/off；非法值 400。
+		EgressViolationNotify *string `json:"egress_violation_notify"`
 		// 反 AI 蜜罐出口防线（反蜜罐 v6 §29.2/§29.3）。改动即时生效，无需重启。
 		EgressContentDenyEnabled *bool `json:"egress_content_deny_enabled"`
 		TarpitEnabled            *bool `json:"tarpit_enabled"`
@@ -3620,6 +3625,21 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if s.m.egressAllow != nil {
 			s.m.egressAllow.rebuildEgressAllow()
+		}
+	}
+	// v9-A3-4 违规告警策略（§36.5）：三态校验。v9NotifyViolation 每次违规现读，
+	// 无需热更钩子。
+	if req.EgressViolationNotify != nil {
+		notifyPolicy := strings.TrimSpace(strings.ToLower(*req.EgressViolationNotify))
+		switch notifyPolicy {
+		case "off", "enforce", "always":
+		default:
+			writeErr(w, 400, "egress_violation_notify 必须是 off、enforce 或 always")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingEgressViolationNotify, notifyPolicy); err != nil {
+			writeErr(w, 500, err.Error())
+			return
 		}
 	}
 	// 反 AI 蜜罐出口防线（反蜜罐 v6 §29.2/§29.3）：内容级密钥拦截 + tarpit 配额，

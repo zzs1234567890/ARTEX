@@ -54,6 +54,8 @@ export default function SystemSettingsPage() {
   const [egressAllowMode, setEgressAllowMode] = React.useState("off");
   const [egressAllowHosts, setEgressAllowHosts] = React.useState("");
   const [savingEgressAllow, setSavingEgressAllow] = React.useState(false);
+  // v9-A3-4 违规告警策略(§36.5):enforce=仅 enforce 违规必发(默认);always=observe 也发(收基线期用);off=不发。
+  const [egressViolationNotify, setEgressViolationNotify] = React.useState("enforce");
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
 
@@ -75,6 +77,7 @@ export default function SystemSettingsPage() {
     setEgressDenyHosts(s.egress_deny_hosts ?? "");
     setEgressAllowMode(s.egress_allow_mode ?? "off");
     setEgressAllowHosts(s.egress_allow_hosts ?? "");
+    setEgressViolationNotify(s.egress_violation_notify ?? "enforce");
   }, []);
 
   const saveWorkers = () => {
@@ -240,6 +243,27 @@ export default function SystemSettingsPage() {
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
       .finally(() => setSavingEgressAllow(false));
+  };
+
+  // v9-A3-4 违规告警策略切换:即时生效。告警走「通知渠道」里配置的 email/webhook 等。
+  const changeEgressViolationNotify = (v: string) => {
+    setEgressViolationNotify(v); // optimistic
+    api
+      .setSettings({ egress_violation_notify: v })
+      .then((s) => {
+        apply(s);
+        toast.success(
+          v === "always"
+            ? "违规告警：observe + enforce 都发（收基线期推荐，配合 10 分钟同 host 节流）"
+            : v === "off"
+              ? "违规告警已关闭"
+              : "违规告警：仅 enforce 违规必发",
+        );
+      })
+      .catch((e) => {
+        setEgressViolationNotify("enforce"); // revert on failure
+        toast.error(`保存失败：${(e as Error).message}`);
+      });
   };
 
   // Persist a web-search patch (enable and/or backend). Optimistic with refetch.
@@ -556,6 +580,25 @@ export default function SystemSettingsPage() {
                   保存名单
                 </Button>
               </div>
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="egress-violation-notify" className="text-sm font-normal text-muted-foreground">
+                {egressViolationNotify === "always"
+                  ? "always · observe + enforce 违规都发告警（收基线期推荐）"
+                  : egressViolationNotify === "off"
+                    ? "off · 不发违规告警"
+                    : "enforce · 仅 enforce 违规必发（默认）"}
+              </Label>
+              <Select value={egressViolationNotify} onValueChange={changeEgressViolationNotify} disabled={!loaded}>
+                <SelectTrigger id="egress-violation-notify" className="w-32">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="enforce">enforce</SelectItem>
+                  <SelectItem value="always">always</SelectItem>
+                  <SelectItem value="off">off</SelectItem>
+                </SelectContent>
+              </Select>
             </div>
           </CardContent>
         </Card>

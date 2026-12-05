@@ -201,3 +201,62 @@ func TestV9DoHDenyTaskScoped(t *testing.T) {
 		t.Fatalf("off mode must not block DoH, got %+v", d)
 	}
 }
+
+// TestV9NotifyViolationPolicyGate covers the v9-A3-4 alert policy gate
+// (§36.5): off silences everything, default=enforce notifies only enforce
+// hits, always also covers observe, and the per-host 10min throttle arms on
+// the first send attempt. No channels are configured in the test DB, so the
+// fan-out loop is a no-op — this asserts the gate/throttle logic, not SMTP.
+func TestV9NotifyViolationPolicyGate(t *testing.T) {
+	st, pg := testEgressAllowState(t)
+	old, hasOld, _ := pg.GetSetting(settingEgressViolationNotify)
+	t.Cleanup(func() {
+		if hasOld {
+			_ = pg.SetSetting(settingEgressViolationNotify, old)
+		} else {
+			_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, settingEgressViolationNotify)
+		}
+	})
+	st.policy.Store(egressallow.New(egressallow.ModeEnforce, "pypi.org"))
+	defer st.policy.Store(nil)
+
+	// off: policy gate returns before the throttle is armed.
+	_ = pg.SetSetting(settingEgressViolationNotify, "off")
+	st.v9NotifyViolation("c2.attacker.net", egressallow.ModeEnforce, 0)
+	st.assetMu.Lock()
+	_, armed := st.assetOK["notify|c2.attacker.net"]
+	st.assetMu.Unlock()
+	if armed {
+		t.Fatalf("off policy must not arm the notify throttle")
+	}
+
+	// default (unset) = enforce: an enforce hit arms the throttle.
+	_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, settingEgressViolationNotify)
+	st.v9NotifyViolation("c2.attacker.net", egressallow.ModeEnforce, 0)
+	st.assetMu.Lock()
+	_, armed = st.assetOK["notify|c2.attacker.net"]
+	st.assetMu.Unlock()
+	if !armed {
+		t.Fatalf("default policy (enforce) must arm the notify throttle on an enforce hit")
+	}
+
+	// default policy + observe hit: must NOT arm (throttle absent for the
+	// fresh host) — observe hits stay silent unless policy=always.
+	st.v9NotifyViolation("observe-only.attacker.net", egressallow.ModeObserve, 42)
+	st.assetMu.Lock()
+	_, armed = st.assetOK["notify|observe-only.attacker.net"]
+	st.assetMu.Unlock()
+	if armed {
+		t.Fatalf("observe hit must not alert under default (enforce) policy")
+	}
+
+	// always: observe hit now arms.
+	_ = pg.SetSetting(settingEgressViolationNotify, "always")
+	st.v9NotifyViolation("observe-only.attacker.net", egressallow.ModeObserve, 42)
+	st.assetMu.Lock()
+	_, armed = st.assetOK["notify|observe-only.attacker.net"]
+	st.assetMu.Unlock()
+	if !armed {
+		t.Fatalf("always policy must alert on observe hits")
+	}
+}

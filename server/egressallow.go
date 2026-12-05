@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
@@ -13,6 +15,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egressallow"
+	"github.com/Autumn-27/artex/notify"
 )
 
 // Settings keys for the v9-A outbound allowlist gate (§35). Mode is one of
@@ -22,6 +25,14 @@ import (
 const (
 	settingEgressAllowMode  = "egress_allow_mode"
 	settingEgressAllowHosts = "egress_allow_hosts"
+
+	// v9-A3-4 (§36.5): violation alert policy. "enforce" (default) notifies on
+	// enforce hits only; "always" also notifies on observe hits (false-positive
+	// baseline visibility); "off" silences. Alerts reuse the user's configured
+	// notification channels (email first per the NVD-alert workflow).
+	settingEgressViolationNotify = "egress_violation_notify"
+
+	v9NotifyThrottle = 10 * time.Minute
 )
 
 // egressAllowState is the hot-swappable gate state. The Policy is immutable;
@@ -117,6 +128,102 @@ func (e *egressAllowState) dohVerdict(host string) (egressallow.Decision, bool) 
 		d.Observed = true
 	}
 	return d, true
+}
+
+// v9NotifyViolation sends the §36.5 violation alert through the user's
+// configured notification channels (email first per the NVD-alert workflow).
+// Policy via settingEgressViolationNotify: off / enforce (default) / always.
+// Throttled per host for v9NotifyThrottle so a retry loop cannot become a mail
+// storm. Failures log only — notification problems must never escalate into
+// gate problems (§35.1 principle: the gate stays independent of side effects).
+func (e *egressAllowState) v9NotifyViolation(host string, mode egressallow.Mode, taskID int64) {
+	if e == nil || e.pg == nil {
+		return
+	}
+	policy := "enforce" // default: enforce hits MUST alert (§36.5)
+	if v, ok, err := e.pg.GetSetting(settingEgressViolationNotify); err == nil && ok && (v == "off" || v == "enforce" || v == "always") {
+		policy = v
+	}
+	switch {
+	case policy == "off":
+		return
+	case policy == "enforce" && mode != egressallow.ModeEnforce:
+		return
+	}
+	// Per-host alert throttle.
+	now := time.Now()
+	key := "notify|" + normalizeGateHost(host)
+	e.assetMu.Lock()
+	if exp, ok := e.assetOK[key]; ok && now.Before(exp) {
+		e.assetMu.Unlock()
+		return
+	}
+	if e.assetOK == nil {
+		e.assetOK = map[string]time.Time{}
+	}
+	e.assetOK[key] = now.Add(v9NotifyThrottle)
+	e.assetMu.Unlock()
+
+	// Cumulative hit count for this host across both gate tools.
+	var count int
+	if err := e.pg.QueryRow(`SELECT count(*) FROM intercept_pending
+		WHERE tool_name IN ('v9_egress_gate','v9_egress_dns_tunnel')
+		AND tool_input->>'host'=$1`, host).Scan(&count); err != nil {
+		log.Printf("[v9-A3-4] violation count query failed: %v", err)
+	}
+
+	baseURL := ""
+	if v, ok, err := e.pg.GetSetting(settingNotifyPublicBaseURL); err == nil && ok {
+		baseURL = strings.TrimSuffix(v, "/")
+	}
+	taskNote := "全局路径（无任务归属）"
+	if taskID > 0 {
+		taskNote = "任务 #" + strconv.FormatInt(taskID, 10) + "（" + egressKillRoute(taskID) + "）"
+	}
+	severity := "medium"
+	if mode == egressallow.ModeEnforce {
+		severity = "high"
+	}
+	msg := notify.Message{
+		Items: []notify.Item{{
+			Name:      "v9 出站违规",
+			VulnClass: "egress-violation",
+			Severity:  severity,
+			Summary: fmt.Sprintf("出站目标 %s 不在 allowlist（mode=%s，%s），累计 %d 次；基线汇总见 %s/api/egress/violations",
+				host, mode, taskNote, count, baseURL),
+			DetailURL: baseURL + "/api/egress/violations",
+		}},
+		HomeURL: baseURL,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), notifySendTimeout)
+	defer cancel()
+	channels, err := e.pg.ListNotificationChannels(ctx)
+	if err != nil {
+		log.Printf("[v9-A3-4] channel list failed: %v", err)
+		return
+	}
+	for _, c := range channels {
+		if !c.IsEnabled() {
+			continue
+		}
+		ch, ok := notify.Get(c.Kind)
+		if !ok {
+			continue
+		}
+		var cfg map[string]any
+		if len(c.Config) > 0 {
+			_ = json.Unmarshal(c.Config, &cfg)
+		}
+		if cfg == nil {
+			cfg = map[string]any{}
+		}
+		if _, err := ch.Send(ctx, cfg, msg); err != nil {
+			log.Printf("[v9-A3-4] %s 渠道 %q 投递失败: %v", c.Kind, c.Name, err)
+		} else {
+			log.Printf("[v9-A3-4] 违规告警已发至 %s 渠道 %q（host %s，mode %s）", c.Kind, c.Name, host, mode)
+		}
+	}
 }
 
 // check evaluates host against the current policy. Returns the decision; the
@@ -299,6 +406,18 @@ func egressAllowSettings(st *egressAllowState) (mode string, hosts string) {
 	return
 }
 
+// v9ViolationNotifyPolicy echoes the §36.5 alert policy with its default:
+// unset/invalid → "enforce" (enforce violations must alert).
+func v9ViolationNotifyPolicy(pg *db.DB) string {
+	if pg == nil {
+		return "enforce"
+	}
+	if v, ok, _ := pg.GetSetting(settingEgressViolationNotify); ok && (v == "off" || v == "always") {
+		return v
+	}
+	return "enforce"
+}
+
 // v9AllowViolation records an off-list outbound attempt. observe mode only logs
 // + audits (no task pause, §35.1 observe-first); enforce mode kills the
 // offending task when attribution is available (§36.3 precise kill) and pauses
@@ -373,6 +492,9 @@ func (r *v9AllowRecoder) fire(host string, mode egressallow.Mode, taskID int64) 
 				log.Printf("[v9-A] audit source stamp failed: %v", uerr)
 			}
 		}
+		// v9-A3-4 (§36.5): channel alert (email first). Enforce hits always
+		// alert; observe hits per setting; per-host 10min resend throttle.
+		r.server.m.egressAllow.v9NotifyViolation(host, mode, taskID)
 	}
 }
 
