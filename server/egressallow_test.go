@@ -79,3 +79,56 @@ func TestV9AllowUnknownModeDegradesOff(t *testing.T) {
 		t.Fatalf("unknown mode must degrade to off (allow), got %+v", d)
 	}
 }
+
+func TestV9AllowTaskScopedAllowlist(t *testing.T) {
+	st, pg := testEgressAllowState(t)
+	_ = pg.SetSetting(settingEgressAllowMode, "enforce")
+	_ = pg.SetSetting(settingEgressAllowHosts, "pypi.org")
+	st.rebuildEgressAllow()
+
+	// Synthetic task ids — HostsByTask matches assets by task_ids array, no FK.
+	const taskA, taskB = int64(99999901), int64(99999902)
+	_, _ = pg.Exec(`INSERT INTO assets (type, domain, task_ids, company_source)
+		VALUES ('subdomain','taska-target.example.com',$1,'explicit'),
+		       ('subdomain','taskb-target.example.com',$2,'explicit')`, []int64{taskA}, []int64{taskB})
+	t.Cleanup(func() {
+		_, _ = pg.Exec(`DELETE FROM assets WHERE task_ids && $1::bigint[]`, []int64{taskA, taskB})
+	})
+
+	// Task A scope: its own target allowed, tool source allowed, local allowed.
+	if d := st.checkTask(taskA, "taska-target.example.com"); !d.Allowed {
+		t.Fatalf("task A own target must be allowed, got %+v", d)
+	}
+	if d := st.checkTask(taskA, "pypi.org"); !d.Allowed {
+		t.Fatalf("tool source must be allowed in task scope, got %+v", d)
+	}
+	if d := st.checkTask(taskA, "localhost"); !d.Allowed {
+		t.Fatalf("local must be allowed in task scope, got %+v", d)
+	}
+	// Task B's target must NOT be allowed under task A scope — the core §36.2
+	// tightening (global policy would have allowed it).
+	if d := st.checkTask(taskA, "taskb-target.example.com"); !d.Blocked {
+		t.Fatalf("other task's target must be blocked in task A scope, got %+v", d)
+	}
+	// C2 blocked under task scope.
+	if d := st.checkTask(taskA, "c2.attacker.net"); !d.Blocked {
+		t.Fatalf("c2 must be blocked in task scope, got %+v", d)
+	}
+	// taskID=0 falls back to the global path: task B's asset IS allowed there
+	// (it is in the global asset union) — documenting the deliberate fail-open.
+	if d := st.checkTask(0, "taskb-target.example.com"); !d.Allowed {
+		t.Fatalf("taskID=0 must fall back to global allowlist, got %+v", d)
+	}
+	// Live fallback: asset registered AFTER the cached policy was built must be
+	// allowed immediately (no negative cache).
+	if d := st.checkTask(taskB, "not-yet-registered.example.net"); !d.Blocked {
+		t.Fatalf("unregistered host must be blocked in task B scope, got %+v", d)
+	}
+	if _, err := pg.Exec(`INSERT INTO assets (type, domain, task_ids, company_source)
+		VALUES ('subdomain','not-yet-registered.example.net',$1,'explicit')`, []int64{taskB}); err != nil {
+		t.Fatalf("late asset insert: %v", err)
+	}
+	if d := st.checkTask(taskB, "not-yet-registered.example.net"); !d.Allowed {
+		t.Fatalf("late-registered task asset must be allowed via live fallback, got %+v", d)
+	}
+}

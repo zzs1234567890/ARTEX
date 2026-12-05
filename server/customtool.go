@@ -381,7 +381,7 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 	}
 	// v9-A 出站 allowlist（§35）：脚本是反向 shell 主要载体，执行前从代码里
 	// 抽网络字面 host 过闸。observe 模式只告警不拦；enforce 模式拒绝执行。
-	if blocked, reason := s.gateCode(spec.Code, key); blocked {
+	if blocked, reason := s.gateCode(ctx, spec.Code, key); blocked {
 		return actool.Errorf(reason), nil
 	}
 	interp := s.pythonInterpreter()
@@ -479,7 +479,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	}
 	// v9-A 出站 allowlist（§35）：http 工具直连同样过闸，与脚本工具同口径。
 	if u, perr := url.Parse(rawURL); perr == nil && u.Hostname() != "" {
-		if blocked, reason := s.gateHosts([]string{u.Hostname()}, "http"); blocked {
+		if blocked, reason := s.gateHosts(ctx, []string{u.Hostname()}, "http"); blocked {
 			return actool.Errorf(reason), nil
 		}
 	}
