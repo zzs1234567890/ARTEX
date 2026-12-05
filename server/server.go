@@ -53,6 +53,12 @@ type Server struct {
 	setupTokenPath string
 	loginLimiter   *loginLimiter
 
+	// v8-G: jti session revocation. Maps are lazily initialised so the many
+	// &Server{m:m} test constructors keep working without explicit setup.
+	revokedMu sync.Mutex
+	revoked   map[string]bool   // jti -> revoked
+	jtiOwners map[string]string // jti -> subject/user, for revokeUser
+
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count
 	// free slots off the same snapshot and over-promote past the limit.

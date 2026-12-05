@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"math/big"
@@ -83,24 +84,68 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 	return buf, nil
 }
 
-// signJWT issues a 7-day HS256 token for user ARTEX.
-func signJWT(key []byte) (string, error) {
-	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-		Subject:   "ARTEX",
-		ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
-		IssuedAt:  jwt.NewNumericDate(time.Now()),
-	}).SignedString(key)
+// artexClaims is the token payload: a jti (random 16 bytes) is added to the
+// stock RegisteredClaims so a session can be revoked server-side (v8-G).
+type artexClaims struct {
+	jwt.RegisteredClaims
+	JTI string `json:"jti"`
 }
 
-// verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
-func verifyJWT(tokenStr string, key []byte) bool {
-	t, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
+// newJTI returns a cryptographically random 128-bit session id.
+func newJTI() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generate jti: %w", err)
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// signJWT issues a 7-day HS256 token for user ARTEX. Kept for callers that only
+// need a valid token (tests); signJWTFor additionally returns the jti so the
+// issuer can register it for revocation.
+func signJWT(key []byte) (string, error) {
+	tok, _, err := signJWTFor(key, "ARTEX")
+	return tok, err
+}
+
+func signJWTFor(key []byte, user string) (string, string, error) {
+	jti, err := newJTI()
+	if err != nil {
+		return "", "", err
+	}
+	tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, artexClaims{
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   user,
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+		},
+		JTI: jti,
+	}).SignedString(key)
+	if err != nil {
+		return "", "", err
+	}
+	return tok, jti, nil
+}
+
+// parseJWT validates the signature/expiry and returns the claims, including jti.
+func parseJWT(tokenStr string, key []byte) (*artexClaims, error) {
+	claims := &artexClaims{}
+	t, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method")
 		}
 		return key, nil
 	})
-	return err == nil && t.Valid
+	if err != nil || !t.Valid {
+		return nil, fmt.Errorf("invalid token")
+	}
+	return claims, nil
+}
+
+// verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
+func verifyJWT(tokenStr string, key []byte) bool {
+	_, err := parseJWT(tokenStr, key)
+	return err == nil
 }
 
 // extractToken reads the JWT from Authorization: Bearer header,
@@ -115,22 +160,19 @@ func extractToken(r *http.Request) string {
 	return r.URL.Query().Get("token")
 }
 
-// requireAuth wraps h with JWT validation.
-// /api/auth/* and /api/health are exempt.
+// requireAuth wraps h with JWT validation + jti revocation check.
+// ONLY status/init/login stay anonymous (they must, to bootstrap); health is
+// anonymous too. change-password is NOT exempt — it goes through the same
+// authenticate path so a revoked token can never reach it (v8-G).
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" {
+		if p == "/api/auth/status" || p == "/api/auth/init" || p == "/api/auth/login" || p == "/api/health" {
 			h.ServeHTTP(w, r)
 			return
 		}
-		tok := extractToken(r)
-		if tok == "" {
-			writeErr(w, 401, "未授权")
-			return
-		}
-		if !verifyJWT(tok, s.jwtKey) {
-			writeErr(w, 401, "token 无效或已过期")
+		if _, err := s.authenticate(r); err != nil {
+			writeErr(w, 401, err.Error())
 			return
 		}
 		h.ServeHTTP(w, r)
@@ -205,24 +247,26 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.consumeSetupToken() // 初始化成功 → setup token 即刻失效（防重放接管）
-	tok, err := signJWT(s.jwtKey)
+	tok, jti, err := signJWTFor(s.jwtKey, artexUser)
 	if err != nil {
 		writeErr(w, 500, "token 生成失败")
 		return
 	}
+	s.trackJWT(jti, artexUser)
 	writeJSON(w, 200, map[string]any{"token": tok})
 }
 
 // POST /api/auth/change-password — changes the admin password. Requires a valid
-// token (this route is under /api/auth/* which requireAuth exempts, so the token
-// is validated here) AND the current password.
+// (non-revoked) token AND the current password. v8-G: the route is no longer
+// exempt from requireAuth; this second check is defence in depth so a future
+// whitelist mistake can't let a revoked token change the password.
 func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	if !verifyJWT(extractToken(r), s.jwtKey) {
-		writeErr(w, 401, "未授权")
+	if _, err := s.authenticate(r); err != nil {
+		writeErr(w, 401, err.Error())
 		return
 	}
 	var req struct {
@@ -263,6 +307,9 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "保存失败: "+err.Error())
 		return
 	}
+	// v8-G: password change invalidates every session token for this user.
+	// Includes the token used for this very request — client must re-login.
+	s.revokeUserAndLog(artexUser)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -307,10 +354,11 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.loginLimiter.reset(ip)
-	tok, err := signJWT(s.jwtKey)
+	tok, jti, err := signJWTFor(s.jwtKey, artexUser)
 	if err != nil {
 		writeErr(w, 500, "token 生成失败")
 		return
 	}
+	s.trackJWT(jti, artexUser)
 	writeJSON(w, 200, map[string]any{"token": tok})
 }
