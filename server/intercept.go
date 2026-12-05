@@ -426,10 +426,13 @@ func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, err.Error())
 		return
 	}
+	// v8-D: "allow" removed — a failed judge must never auto-allow. A legacy
+	// stored "allow" is read back as "ask" by judgeConfig; writing allow is now
+	// rejected so the UI/API can't reintroduce the fail-open path.
 	switch req.FailAction {
-	case "allow", "ask", "deny":
+	case "ask", "deny":
 	default:
-		writeErr(w, 400, "fail_action 必须是 allow、ask 或 deny")
+		writeErr(w, 400, "fail_action 必须是 ask 或 deny（模型失败不再允许自动放行）")
 		return
 	}
 	switch req.AskTimeoutAction {

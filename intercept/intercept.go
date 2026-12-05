@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"strconv"
 	"strings"
@@ -79,7 +80,8 @@ func taskEmitFromCtx(ctx context.Context) func(db.Activity) {
 // compiledRule is an InterceptRule with the regex pre-compiled (nil for string rules).
 type compiledRule struct {
 	db.InterceptRule
-	re *regexp.Regexp
+	re     *regexp.Regexp
+	broken bool // v8-D (F-11): regex failed to compile — must fail-closed, not vanish
 }
 
 // pendingManager tracks in-flight "ask" requests via per-request channels.
@@ -176,9 +178,14 @@ func (i *Interceptor) loadLocked() error {
 		if r.MatchType == "regex" {
 			re, err := regexp.Compile(r.Pattern)
 			if err != nil {
-				continue // skip rules with bad regex rather than crashing
+				// v8-D: a bad rule must NOT silently disappear. Keep it in the
+				// list marked broken so Match can fail-closed (ask) whenever this
+				// rule's target is relevant, and make the misconfiguration loud.
+				log.Printf("[intercept] 规则 %d(%s) 正则编译失败，已按 fail-closed 标记为 broken: %v", r.ID, r.Name, err)
+				cr.broken = true
+			} else {
+				cr.re = re
 			}
-			cr.re = re
 		}
 		out = append(out, cr)
 	}
@@ -313,7 +320,8 @@ const (
 // Judge default values.
 const (
 	defaultJudgeTimeoutSecs      = 15
-	defaultJudgeFailAction       = "allow"
+	// v8-D (F-12): a failed judge must never auto-allow. Ask a human instead.
+	defaultJudgeFailAction       = "ask"
 	defaultJudgeAskTimeoutSecs   = 300
 	defaultJudgeAskTimeoutAction = "deny"
 )
@@ -338,7 +346,10 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 		Enabled:           i.db.GetBool(settingJudgeEnabled, false),
 		ProfileID:         int64(i.getSettingInt(settingJudgeProfileID, 0)),
 		TimeoutSeconds:    i.getSettingInt(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
-		FailAction:        i.getSettingChoice(settingJudgeFailAction, defaultJudgeFailAction, "allow", "ask", "deny"),
+		// v8-D: "allow" removed from the enum. A previously stored value of
+		// "allow" is not in the allowed set, so getSettingChoice returns the
+		// new default "ask" — old configs are upgraded on read without a migration.
+		FailAction:        i.getSettingChoice(settingJudgeFailAction, defaultJudgeFailAction, "ask", "deny"),
 		AskTimeoutSeconds: i.getSettingInt(settingJudgeAskTimeoutSecs, defaultJudgeAskTimeoutSecs),
 		AskTimeoutAction:  i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
 	}
@@ -390,6 +401,12 @@ func (i *Interceptor) GetJudgeConfig() JudgeConfig { return i.judgeConfig() }
 // SetJudgeConfig persists the judge configuration. An empty Prompt clears the
 // override (the built-in template is used again).
 func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
+	// v8-D: never persist "allow" as the model-failure fallback, even if a caller
+	// bypasses the HTTP validation. Legacy stored "allow" is normalized to "ask"
+	// on read (judgeConfig), so this writes back a safe value.
+	if c.FailAction != "ask" && c.FailAction != "deny" {
+		c.FailAction = defaultJudgeFailAction
+	}
 	if err := i.db.SetBool(settingJudgeEnabled, c.Enabled); err != nil {
 		return err
 	}
@@ -511,6 +528,26 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 		return Decision{}, false
 	}
 	for _, r := range rules {
+		// v8-D (F-11): a broken regex can't tell what it would have matched.
+		// Fail-closed: within this rule's own target scope, ask a human instead
+		// of silently letting the call through. It sits at the rule's original
+		// priority slot, so higher-priority valid rules still win (golden intact).
+		if r.broken && (r.MatchTarget == "tool_name" || r.MatchTarget == "tool_input") {
+			msg := r.Message
+			if msg == "" {
+				msg = "拦截规则 [" + r.Name + "] 正则无效，已转人工确认（fail-closed）"
+			}
+			configJSON, _ := json.Marshal(r.InterceptRule)
+			return Decision{
+				RuleName: r.Name, ConfigDigest: digestInput(configJSON),
+				Action:         "ask",
+				Message:        msg,
+				RuleID:         r.ID,
+				TimeoutEnabled: r.TimeoutEnabled,
+				TimeoutSeconds: r.TimeoutSeconds,
+				TimeoutAction:  r.TimeoutAction,
+			}, true
+		}
 		if ruleMatches(r, toolName, input) {
 			msg := r.Message
 			if msg == "" {
