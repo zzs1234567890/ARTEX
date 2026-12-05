@@ -47,6 +47,14 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 // discoverAndCacheMCP connects to one MCP, lists its tools, and persists the tool
 // names to mcp_tools_cache so the UI shows them without a live connection.
 func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error {
+	// v8-B (plan §34.7): last line of defense — a config may have been written
+	// straight into the DB, bypassing the API/tool checks. Re-validate before
+	// spawning a process. Passing exists=false applies the strict policy; the
+	// reviewed legacy entry (browser|npx) is carried by executorWhitelist, so
+	// a tampered config that swaps in a generic executor is refused here.
+	if err := validateMcpCommand(m, "", false); err != nil {
+		return err
+	}
 	cl, err := connectMCP(ctx, m)
 	if err != nil {
 		return err

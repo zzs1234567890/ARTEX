@@ -847,6 +847,24 @@ func (d *DB) ListMCP() ([]*MCPServer, error) {
 	return out, nil
 }
 
+// GetMCP returns one MCP server by id. Returns (nil, nil) when the id does not
+// exist — used by the v8-B stdio policy to tell a brand-new MCP from an update
+// whose command has not changed (legacy exemption).
+func (d *DB) GetMCP(id int64) (*MCPServer, error) {
+	var m MCPServer
+	var args, env []byte
+	err := d.QueryRow(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure FROM mcp_servers WHERE id=$1`, id).
+		Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	m.Args, m.Env = json.RawMessage(args), json.RawMessage(env)
+	return &m, nil
+}
+
 // MCPToolNames returns the cached tool names for a server (empty until discovered).
 func (d *DB) MCPToolNames(serverID int64) ([]string, error) {
 	rows, err := d.Query(`SELECT tool_name FROM mcp_tools_cache WHERE server_id=$1 ORDER BY tool_name`, serverID)

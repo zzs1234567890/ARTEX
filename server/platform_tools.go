@@ -302,7 +302,13 @@ func (s *Server) toolCreateMCP() actool.CoreTool {
 			if strings.TrimSpace(a.Name) == "" || strings.TrimSpace(a.Transport) == "" {
 				return actool.Errorf("name / transport 必填"), nil
 			}
-			id, err := s.m.pg.SaveMCP(a.toDB())
+			m := a.toDB()
+			// v8-B: same compile-time stdio policy as the API path — human
+			// approval (v8-A) is not a waiver of the executor floor.
+			if err := validateMcpCommandForSave(s.m.pg, m); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			id, err := s.m.pg.SaveMCP(m)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -319,7 +325,11 @@ func (s *Server) toolUpdateMCP() actool.CoreTool {
 			if a.ID == 0 {
 				return actool.Errorf("id 必填"), nil
 			}
-			if _, err := s.m.pg.SaveMCP(a.toDB()); err != nil {
+			m := a.toDB()
+			if err := validateMcpCommandForSave(s.m.pg, m); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			if _, err := s.m.pg.SaveMCP(m); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			return actool.Text(fmt.Sprintf("mcp updated: id=%d", a.ID)), nil

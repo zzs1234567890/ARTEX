@@ -871,6 +871,13 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	isNew := m.ID == 0
+	// v8-B (plan §34.7): reject generic executors as stdio MCP commands before
+	// saving. Existing MCPs with an unchanged command are exempt, so editing
+	// name/enabled/args never blocks live penetration tools.
+	if err := validateMcpCommandForSave(pg, &m); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	id, err := pg.SaveMCP(&m)
 	if err != nil {
 		writeErr(w, 500, err.Error())
