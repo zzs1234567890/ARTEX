@@ -255,4 +255,4 @@ d0ac27c9f1ff3c840d7ddc0e126be2bdfbe001693ae9d340cbf3c47a5900cc69
 - **设置 UI**：v9-A 卡片新增「违规告警策略」下拉；类型定义同步。
 - 验证：`TestV9NotifyViolationPolicyGate`（off/enforce/always 三态 + 节流armed断言）+ v9 全量回归全绿。
 - **部署教训（重要）**：`artex.exe` 必须以**非沙箱**方式启动——沙箱监督器会在 worker spawn python/bash 子进程时硬杀整个进程树（3 次复现：领取意图后 30-45s 静默死亡 exit 1，无 panic 无事件日志）。非沙箱启动后同一意图 47s 正常跑完。
-- 运行态：observe 继续；SHA256 见 SHA256-v22.txt（8e7f1639…）。
+- 运行态：observe 继续；SHA256 见 SHA256-v22.txt（ff0a097a…（重构建：修正遗漏 -tags embedui，前端已真正内嵌））。
