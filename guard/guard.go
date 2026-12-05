@@ -66,6 +66,32 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 			g.budgetStatus())
 		return g.block(ev.ToolName, "task-token-budget: "+msg, "")
 	}
+	// v8-A (plan §34.2): platform-surface tools short-circuit before the
+	// IsToolEnabled check. They are not in intercept_enabled_tools, so the
+	// upstream path `!IsToolEnabled -> allow` let an agent reconfigure its own
+	// tool surface (create_mcp / custom tools / skills / global asset deletion)
+	// without the rule engine ever seeing the call. Compile-time policy, not
+	// DB config: a leaked JWT + settings PUT cannot switch this off.
+	if PlatformToolDecision(ev.ToolName) {
+		if ctx.Err() != nil {
+			return g.block(ev.ToolName, systemBlockMessage("工作已取消，平台安全管控阻止执行"), "")
+		}
+		if g.interceptor == nil {
+			// No approval channel exists — fail closed rather than let a
+			// platform-configuration call through ungated.
+			return g.block(ev.ToolName, systemBlockMessage("平台管控：平台配置类工具需要人工审批通道，当前部署未启用拦截，已拒绝。"), "")
+		}
+		dec := intercept.Decision{
+			Action:   "ask",
+			RuleName: "platform-tool-baseline",
+			Message:  "平台配置变更审批：该工具会改变平台工具面本身（MCP/工具/Skill/全局资产），确认是你本人授权的配置操作再批准。批准仅表示允许进入规则引擎，不豁免后续规则。",
+		}
+		if !g.interceptor.HandleAsk(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input) {
+			return g.block(ev.ToolName, systemBlockMessage("人工审批未通过（平台配置类工具）"), "")
+		}
+		// Approval is not a bypass: fall through to hardpolicy / scanSecrets /
+		// applyIntercept so deny rules still get a say.
+	}
 	// Extract the shell-command surface for the audit log: Bash + the interactive-shell
 	// tools (shell_open's command, shell_send's text). Destructive/exfil gating is no
 	// longer hard-coded here — it now lives in the DB intercept rules, evaluated by
@@ -127,7 +153,11 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 	if g.interceptor == nil {
 		return hook.Result{}
 	}
-	if !g.interceptor.IsToolEnabled(ev.ToolName) {
+	// Platform tools are deliberately outside intercept_enabled_tools (that is
+	// why they bypassed rules upstream). v8-A: after human approval they still
+	// enter rule evaluation so any tool-scoped deny rule can veto them — approval
+	// grants access to the engine, not a bypass of it.
+	if !g.interceptor.IsToolEnabled(ev.ToolName) && !PlatformToolDecision(ev.ToolName) {
 		return hook.Result{}
 	}
 	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
