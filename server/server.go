@@ -294,6 +294,14 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// onViolation 走与 deny 同一条熔断链；observe 模式只告警不拦。
 	v9Rec := newV9AllowRecorder(s)
 	s.m.egressAllow.onViolation = v9Rec.fire
+	// §37.3 honeypot-rule enforce routing shares the gate's circuit breakers
+	// (§36.3 precise kill / pause-all), exactly like the generic allowlist path.
+	s.m.egressAllow.onKill = func(taskID int64, host string) {
+		v9Rec.server.killTaskOnEgressViolation(taskID, host)
+	}
+	s.m.egressAllow.onPauseAll = func(host string) {
+		v9Rec.server.pauseAllOnEgressViolation(host)
+	}
 	mcphttp.EgressAllowCheck = func(host string) error {
 		d := s.m.egressAllow.check(host)
 		if d.Blocked {
@@ -3393,6 +3401,9 @@ func (s *Server) settingsPayload() map[string]any {
 		// v9-A3-4 违规告警策略（§36.5）：enforce(默认)/always/off。告警内容与渠道见
 		// v9NotifyViolation；策略值在每次违规时现读，改完即时生效。
 		"egress_violation_notify": v9ViolationNotifyPolicy(s.m.pg),
+		// §37.3 蜜罐规则总开关（on 默认/off）：内容不可配，此键只是误报时的
+		// 熔断开关，改完即时生效（每次判定现读）。
+		"egress_honeypot_rules": v9HoneypotRulesSetting(s.m.pg),
 		// 反 AI 蜜罐出口防线（反蜜罐 v6 §29.2/§29.3）。内容级密钥拦截默认开：
 		// 外发 query/body 命中密钥形态 → 403 + 全任务暂停（宁可误停）。tarpit 每
 		// host 请求配额默认 300：超限后该 host 后续请求 403 并打标资产（不 pause）。
@@ -3471,6 +3482,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		EgressAllowHosts *string `json:"egress_allow_hosts"`
 		// v9-A3-4 违规告警策略（§36.5）。enforce/always/off；非法值 400。
 		EgressViolationNotify *string `json:"egress_violation_notify"`
+		// §37.3 蜜罐规则总开关。on/off；非法值 400。
+		EgressHoneypotRules *string `json:"egress_honeypot_rules"`
 		// 反 AI 蜜罐出口防线（反蜜罐 v6 §29.2/§29.3）。改动即时生效，无需重启。
 		EgressContentDenyEnabled *bool `json:"egress_content_deny_enabled"`
 		TarpitEnabled            *bool `json:"tarpit_enabled"`
@@ -3638,6 +3651,20 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.m.pg.SetSetting(settingEgressViolationNotify, notifyPolicy); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	// §37.3 蜜罐规则总开关：on/off 二态校验。判定路径每次现读，即时生效。
+	if req.EgressHoneypotRules != nil {
+		v := strings.TrimSpace(strings.ToLower(*req.EgressHoneypotRules))
+		switch v {
+		case "on", "off":
+		default:
+			writeErr(w, 400, "egress_honeypot_rules 必须是 on 或 off")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingEgressHoneypotRules, v); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

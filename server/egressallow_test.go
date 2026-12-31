@@ -222,7 +222,7 @@ func TestV9NotifyViolationPolicyGate(t *testing.T) {
 
 	// off: policy gate returns before the throttle is armed.
 	_ = pg.SetSetting(settingEgressViolationNotify, "off")
-	st.v9NotifyViolation("c2.attacker.net", egressallow.ModeEnforce, 0)
+	st.v9NotifyViolation("c2.attacker.net", egressallow.ModeEnforce, 0, "v9 出站违规", "测试摘要：出站目标 c2.attacker.net 不在 allowlist")
 	st.assetMu.Lock()
 	_, armed := st.assetOK["notify|c2.attacker.net"]
 	st.assetMu.Unlock()
@@ -232,7 +232,7 @@ func TestV9NotifyViolationPolicyGate(t *testing.T) {
 
 	// default (unset) = enforce: an enforce hit arms the throttle.
 	_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, settingEgressViolationNotify)
-	st.v9NotifyViolation("c2.attacker.net", egressallow.ModeEnforce, 0)
+	st.v9NotifyViolation("c2.attacker.net", egressallow.ModeEnforce, 0, "v9 出站违规", "测试摘要：出站目标 c2.attacker.net 不在 allowlist")
 	st.assetMu.Lock()
 	_, armed = st.assetOK["notify|c2.attacker.net"]
 	st.assetMu.Unlock()
@@ -242,7 +242,7 @@ func TestV9NotifyViolationPolicyGate(t *testing.T) {
 
 	// default policy + observe hit: must NOT arm (throttle absent for the
 	// fresh host) — observe hits stay silent unless policy=always.
-	st.v9NotifyViolation("observe-only.attacker.net", egressallow.ModeObserve, 42)
+	st.v9NotifyViolation("observe-only.attacker.net", egressallow.ModeObserve, 42, "v9 出站违规", "测试摘要：出站目标 observe-only.attacker.net 不在 allowlist")
 	st.assetMu.Lock()
 	_, armed = st.assetOK["notify|observe-only.attacker.net"]
 	st.assetMu.Unlock()
@@ -252,11 +252,158 @@ func TestV9NotifyViolationPolicyGate(t *testing.T) {
 
 	// always: observe hit now arms.
 	_ = pg.SetSetting(settingEgressViolationNotify, "always")
-	st.v9NotifyViolation("observe-only.attacker.net", egressallow.ModeObserve, 42)
+	st.v9NotifyViolation("observe-only.attacker.net", egressallow.ModeObserve, 42, "v9 出站违规", "测试摘要：出站目标 observe-only.attacker.net 不在 allowlist")
 	st.assetMu.Lock()
 	_, armed = st.assetOK["notify|observe-only.attacker.net"]
 	st.assetMu.Unlock()
 	if !armed {
 		t.Fatalf("always policy must alert on observe hits")
+	}
+}
+
+// --- §37.3 quick win #2: built-in wpsec-Pro honeypot egress rules ---
+
+// TestV9HoneypotVerdictModes covers mode behavior of the built-in rule deny:
+// enforce blocks, observe reports without blocking, off no-ops entirely.
+// Pure state construction — no PG needed (nil pg reads as "kill switch on").
+func TestV9HoneypotVerdictModes(t *testing.T) {
+	newState := func(mode egressallow.Mode) *egressAllowState {
+		st := &egressAllowState{}
+		st.policy.Store(egressallow.New(mode, ""))
+		return st
+	}
+	// enforce: a honeypot domain (Pro rule h1: itpub.net) is blocked even with
+	// an empty allowlist.
+	st := newState(egressallow.ModeEnforce)
+	d, rule, hit := st.honeypotVerdict("itpub.net")
+	if !hit || !d.Blocked {
+		t.Fatalf("enforce must block itpub.net, got hit=%v blocked=%v", hit, d.Blocked)
+	}
+	if rule.ID != "h1_cnrstar_domain_url_1" {
+		t.Fatalf("rule id = %q, want h1_cnrstar_domain_url_1", rule.ID)
+	}
+	if rule.Reason == "" {
+		t.Fatal("reason must carry the Pro dataset text for audit")
+	}
+	// observe: reported, not blocked.
+	st = newState(egressallow.ModeObserve)
+	d, _, hit = st.honeypotVerdict("itpub.net")
+	if !hit || d.Blocked || !d.Observed {
+		t.Fatalf("observe must report w/o blocking, got hit=%v blocked=%v observed=%v", hit, d.Blocked, d.Observed)
+	}
+	// off: silent.
+	st = newState(egressallow.ModeOff)
+	if _, _, hit = st.honeypotVerdict("itpub.net"); hit {
+		t.Fatal("off mode must not fire honeypot rules")
+	}
+	// non-honeypot host: no verdict, allowlist keeps deciding.
+	st = newState(egressallow.ModeEnforce)
+	if _, _, hit = st.honeypotVerdict("pypi.org"); hit {
+		t.Fatal("clean host must not fire honeypot rules")
+	}
+}
+
+// TestV9HoneypotToolSourceExemption asserts the §37.3 runtime filter: a host
+// explicitly whitelisted as a tool source is NEVER denied by community rules,
+// even when a rule pattern matches it. The deny-outranks-allowlist semantics
+// only apply to task-asset targets.
+func TestV9HoneypotToolSourceExemption(t *testing.T) {
+	st := &egressAllowState{}
+	st.policy.Store(egressallow.New(egressallow.ModeEnforce, ""))
+	defer st.policy.Store(nil)
+	// hm.baidu.com matches Pro rule h91 — whitelisted as a tool source here.
+	// Exemption reuses the Policy grammar exactly: exact entry covers the bare
+	// host, ".apex" suffix entry covers subdomains (not the apex itself) —
+	// same semantics the main gate applies to allow entries.
+	st.toolAllow.Store(egressallow.New(egressallow.ModeOff, "hm.baidu.com,.hm.baidu.com"))
+	if _, _, hit := st.honeypotVerdict("hm.baidu.com"); hit {
+		t.Fatal("tool-source host must be exempt from honeypot rules")
+	}
+	if _, _, hit := st.honeypotVerdict("static.hm.baidu.com"); hit {
+		t.Fatal("tool-source SUBDOMAIN must also be exempt (suffix entry)")
+	}
+	// Same rule, host NOT whitelisted → fires.
+	if _, _, hit := st.honeypotVerdict("cnzz.com"); !hit {
+		t.Fatal("non-whitelisted honeypot domain must still fire")
+	}
+	// Empty/nil toolAllow (not yet rebuilt): rules fire normally.
+	st2 := &egressAllowState{}
+	st2.policy.Store(egressallow.New(egressallow.ModeEnforce, ""))
+	defer st2.policy.Store(nil)
+	if _, _, hit := st2.honeypotVerdict("hm.baidu.com"); !hit {
+		t.Fatal("absent toolAllow must not blanket-exempt everything")
+	}
+}
+
+// TestV9HoneypotKillSwitch covers setting egress_honeypot_rules=off: rules go
+// silent without a rebuild. Needs PG only for the settings round-trip.
+func TestV9HoneypotKillSwitch(t *testing.T) {
+	st, pg := testEgressAllowState(t)
+	old, hasOld, _ := pg.GetSetting(settingEgressHoneypotRules)
+	t.Cleanup(func() {
+		if hasOld {
+			_ = pg.SetSetting(settingEgressHoneypotRules, old)
+		} else {
+			_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, settingEgressHoneypotRules)
+		}
+	})
+	st.policy.Store(egressallow.New(egressallow.ModeEnforce, ""))
+	defer st.policy.Store(nil)
+
+	// default (unset) = on: verdict fires.
+	if _, _, hit := st.honeypotVerdict("itpub.net"); !hit {
+		t.Fatal("default (unset) must keep rules on")
+	}
+	// off: silent.
+	_ = pg.SetSetting(settingEgressHoneypotRules, "off")
+	if _, _, hit := st.honeypotVerdict("itpub.net"); hit {
+		t.Fatal("kill switch must silence rules without a rebuild")
+	}
+	// echo helper agrees.
+	if v9HoneypotRulesSetting(pg) != "off" {
+		t.Fatal("settings echo must report off")
+	}
+	_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, settingEgressHoneypotRules)
+	if v9HoneypotRulesSetting(pg) != "on" {
+		t.Fatal("settings echo default must be on")
+	}
+}
+
+// TestV9GateURLHoneypotRule covers the full-URL layer (http tool): type 3/5
+// patterns that only match with a path/query fire here, and the enforce/observe
+// routing matches the host gate.
+func TestV9GateURLHoneypotRule(t *testing.T) {
+	st := &egressAllowState{}
+	st.policy.Store(egressallow.New(egressallow.ModeEnforce, ""))
+	defer st.policy.Store(nil)
+	s := &Server{m: &Manager{egressAllow: st}}
+
+	// Enforce: HFish resource fingerprint on a full URL is blocked.
+	blocked, reason := s.gateURL(nil, "https://target.example.com/wp-includes/images/w-logo-blue.png?ver=1", "http")
+	if !blocked || reason == "" {
+		t.Fatalf("enforce must block the fingerprint URL, got blocked=%v reason=%q", blocked, reason)
+	}
+	// Same host, bare URL: resource rule must NOT fire at host level.
+	if blocked, _ := s.gateURL(nil, "https://target.example.com/", "http"); blocked {
+		t.Fatal("bare URL must not fire the path-level resource rule")
+	}
+	// jsonp keyword rule (type 5, needs a query string; the pattern requires
+	// at least one char between "?" and "callback").
+	blocked, _ = s.gateURL(nil, "https://target.example.com/api?x=1&callback=jQuery123", "http")
+	if !blocked {
+		t.Fatal("jsonp callback keyword must fire at URL level")
+	}
+	// Observe: reported but not blocking.
+	st.policy.Store(egressallow.New(egressallow.ModeObserve, ""))
+	defer st.policy.Store(nil)
+	blocked, _ = s.gateURL(nil, "https://target.example.com/api?callback=x", "http")
+	if blocked {
+		t.Fatal("observe must not block the http tool call")
+	}
+	// Off: silent.
+	st.policy.Store(egressallow.New(egressallow.ModeOff, ""))
+	defer st.policy.Store(nil)
+	if blocked, _ := s.gateURL(nil, "https://target.example.com/api?callback=x", "http"); blocked {
+		t.Fatal("off mode must not block")
 	}
 }

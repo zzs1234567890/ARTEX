@@ -15,6 +15,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egressallow"
+	"github.com/Autumn-27/artex/honeypotrules"
 	"github.com/Autumn-27/artex/notify"
 )
 
@@ -32,6 +33,11 @@ const (
 	// notification channels (email first per the NVD-alert workflow).
 	settingEgressViolationNotify = "egress_violation_notify"
 
+	// §37.3 quick win #2: built-in wpsec-Pro honeypot egress rules. "on"
+	// (default) — the rule set is non-configurable content-wise; this key is
+	// only a kill switch for false positives (rollback without a rebuild).
+	settingEgressHoneypotRules = "egress_honeypot_rules"
+
 	v9NotifyThrottle = 10 * time.Minute
 )
 
@@ -39,8 +45,13 @@ const (
 // a settings change rebuilds a fresh one and atomically swaps it in.
 type egressAllowState struct {
 	policy atomic.Pointer[egressallow.Policy]
-	pg     *db.DB
-	assets *db.AssetStore
+	// toolAllow is the tool-source-only allowlist (off-mode Policy used purely
+	// as a membership set): hosts explicitly whitelisted as infrastructure are
+	// EXEMPT from the §37.3 honeypot-rule deny — a honeypot rule colliding with
+	// a tool source is a rule error, not a reason to break git/pip/npm.
+	toolAllow atomic.Pointer[egressallow.Policy]
+	pg        *db.DB
+	assets    *db.AssetStore
 	// gen bumps on every settings-driven rebuild so per-task policies derived
 	// from a stale mode/tool-host snapshot are invalidated (§36.2).
 	gen atomic.Uint64
@@ -58,6 +69,10 @@ type egressAllowState struct {
 	// taskID is 0 for the global path (chat/system/MCP) and the owning task's
 	// registry id for task runs (§36.2).
 	onViolation func(host string, mode egressallow.Mode, taskID int64)
+	// §37.3 honeypot-rule enforce routing — same circuit breakers as above,
+	// wired in Server.New alongside onViolation.
+	onKill     func(taskID int64, host string)
+	onPauseAll func(host string)
 }
 
 // taskPolEntry is one cached per-task policy snapshot.
@@ -94,6 +109,9 @@ func (e *egressAllowState) rebuildEgressAllow() {
 	}
 	policy := egressallow.New(mode, toolHosts, assetHosts)
 	e.policy.Store(policy)
+	// §37.3: keep the tool-source-only membership set for honeypot-rule
+	// exemption (deny must never outrank infrastructure the user whitelisted).
+	e.toolAllow.Store(egressallow.New(egressallow.ModeOff, toolHosts))
 	e.gen.Add(1) // invalidate cached per-task policies (§36.2)
 	log.Printf("[v9-A] egress allowlist rebuilt: mode=%s tool_hosts=%q asset_hosts=%d", mode, toolHosts, len(assetHosts))
 }
@@ -130,13 +148,66 @@ func (e *egressAllowState) dohVerdict(host string) (egressallow.Decision, bool) 
 	return d, true
 }
 
+// v9HoneypotRulesSetting echoes the §37.3 kill switch with its default (on).
+func v9HoneypotRulesSetting(pg *db.DB) string {
+	if pg != nil {
+		if v, ok, _ := pg.GetSetting(settingEgressHoneypotRules); ok && v == "off" {
+			return "off"
+		}
+	}
+	return "on"
+}
+
+// honeypotRulesEnabled reads the §37.3 kill switch; unset → on (default).
+func honeypotRulesEnabled(pg *db.DB) bool {
+	if pg == nil {
+		return true
+	}
+	if v, ok, _ := pg.GetSetting(settingEgressHoneypotRules); ok && v == "off" {
+		return false
+	}
+	return true
+}
+
+// honeypotVerdict is the §37.3 built-in wpsec-Pro honeypot rule deny. A rule
+// hit outranks the allowlist (task targets included — a task aiming at a
+// honeypot-imitated domain is exactly the threat), EXCEPT the tool-source
+// allowlist which wins (a rule colliding with user-whitelisted infrastructure
+// is a rule error, not a violation). Mode-respecting: enforce blocks, observe
+// alerts, off no-ops. Kill switch: setting egress_honeypot_rules=off.
+func (e *egressAllowState) honeypotVerdict(host string) (egressallow.Decision, honeypotrules.Rule, bool) {
+	mode := e.currentMode()
+	if mode == egressallow.ModeOff || !honeypotRulesEnabled(e.pg) {
+		return egressallow.Decision{}, honeypotrules.Rule{}, false
+	}
+	// Tool-source exemption first: allowlisted infrastructure must never be
+	// denied by community rules (§37.3 filter step, made runtime-safe).
+	if p := e.toolAllow.Load(); p != nil && p.Allowed(host) {
+		return egressallow.Decision{}, honeypotrules.Rule{}, false
+	}
+	rule, hit := honeypotrules.MatchHost(host)
+	if !hit {
+		return egressallow.Decision{}, honeypotrules.Rule{}, false
+	}
+	d := egressallow.Decision{Mode: mode, Host: host,
+		Reason: fmt.Sprintf("蜜罐特征规则命中 [wpsec-pro %s]：%s", rule.ID, rule.Reason)}
+	if mode == egressallow.ModeEnforce {
+		d.Blocked = true
+	} else {
+		d.Observed = true
+	}
+	return d, rule, true
+}
+
 // v9NotifyViolation sends the §36.5 violation alert through the user's
 // configured notification channels (email first per the NVD-alert workflow).
 // Policy via settingEgressViolationNotify: off / enforce (default) / always.
 // Throttled per host for v9NotifyThrottle so a retry loop cannot become a mail
 // storm. Failures log only — notification problems must never escalate into
 // gate problems (§35.1 principle: the gate stays independent of side effects).
-func (e *egressAllowState) v9NotifyViolation(host string, mode egressallow.Mode, taskID int64) {
+// itemName/summary come from the caller: the generic gate and the §37.3
+// honeypot rules describe their hits differently.
+func (e *egressAllowState) v9NotifyViolation(host string, mode egressallow.Mode, taskID int64, itemName, summary string) {
 	if e == nil || e.pg == nil {
 		return
 	}
@@ -164,33 +235,18 @@ func (e *egressAllowState) v9NotifyViolation(host string, mode egressallow.Mode,
 	e.assetOK[key] = now.Add(v9NotifyThrottle)
 	e.assetMu.Unlock()
 
-	// Cumulative hit count for this host across both gate tools.
-	var count int
-	if err := e.pg.QueryRow(`SELECT count(*) FROM intercept_pending
-		WHERE tool_name IN ('v9_egress_gate','v9_egress_dns_tunnel')
-		AND tool_input->>'host'=$1`, host).Scan(&count); err != nil {
-		log.Printf("[v9-A3-4] violation count query failed: %v", err)
-	}
-
-	baseURL := ""
-	if v, ok, err := e.pg.GetSetting(settingNotifyPublicBaseURL); err == nil && ok {
-		baseURL = strings.TrimSuffix(v, "/")
-	}
-	taskNote := "全局路径（无任务归属）"
-	if taskID > 0 {
-		taskNote = "任务 #" + strconv.FormatInt(taskID, 10) + "（" + egressKillRoute(taskID) + "）"
-	}
+	// Cumulative hit count is caller-supplied via the summary (v9ViolationCount).
+	baseURL := e.publicBaseURL()
 	severity := "medium"
 	if mode == egressallow.ModeEnforce {
 		severity = "high"
 	}
 	msg := notify.Message{
 		Items: []notify.Item{{
-			Name:      "v9 出站违规",
+			Name:      itemName,
 			VulnClass: "egress-violation",
 			Severity:  severity,
-			Summary: fmt.Sprintf("出站目标 %s 不在 allowlist（mode=%s，%s），累计 %d 次；基线汇总见 %s/api/egress/violations",
-				host, mode, taskNote, count, baseURL),
+			Summary:   summary,
 			DetailURL: baseURL + "/api/egress/violations",
 		}},
 		HomeURL: baseURL,
@@ -258,6 +314,13 @@ func (e *egressAllowState) checkTask(taskID int64, host string) egressallow.Deci
 		if (d.Observed || d.Blocked) && e.onViolation != nil {
 			e.onViolation(host, d.Mode, taskID)
 		}
+		return d
+	}
+	// §37.3: built-in honeypot rules likewise outrank the task-asset allowlist
+	// (a task aiming at a honeypot-imitated domain is the threat itself);
+	// tool-source entries are exempt inside honeypotVerdict.
+	if d, rule, hit := e.honeypotVerdict(host); hit {
+		e.v9HoneypotFire(host, d.Mode, taskID, rule)
 		return d
 	}
 	p := e.taskPolicyFor(taskID)
@@ -354,6 +417,11 @@ func (e *egressAllowState) checkWithAssetFallback(host string) egressallow.Decis
 		if (d.Observed || d.Blocked) && e.onViolation != nil {
 			e.onViolation(host, d.Mode, 0)
 		}
+		return d
+	}
+	// §37.3: honeypot rules on the global path too.
+	if d, rule, hit := e.honeypotVerdict(host); hit {
+		e.v9HoneypotFire(host, d.Mode, 0, rule)
 		return d
 	}
 	d := e.check(host)
@@ -494,11 +562,101 @@ func (r *v9AllowRecoder) fire(host string, mode egressallow.Mode, taskID int64) 
 		}
 		// v9-A3-4 (§36.5): channel alert (email first). Enforce hits always
 		// alert; observe hits per setting; per-host 10min resend throttle.
-		r.server.m.egressAllow.v9NotifyViolation(host, mode, taskID)
+		taskNote := "全局路径（无任务归属）"
+		if taskID > 0 {
+			taskNote = "任务 #" + strconv.FormatInt(taskID, 10) + "（" + egressKillRoute(taskID) + "）"
+		}
+		r.server.m.egressAllow.v9NotifyViolation(host, mode, taskID, "v9 出站违规",
+			fmt.Sprintf("出站目标 %s 不在 allowlist（mode=%s，%s），累计 %d 次；基线汇总见 %s/api/egress/violations",
+				host, mode, taskNote, r.server.m.egressAllow.v9ViolationCount(host), r.server.m.egressAllow.publicBaseURL()))
 	}
 }
 
-// v9TunnelFire records a v9-A3-3 DNS-tunnel signature hit (§36.4). observe
+// publicBaseURL returns the trimmed settingNotifyPublicBaseURL ("" when unset).
+func (e *egressAllowState) publicBaseURL() string {
+	if e == nil || e.pg == nil {
+		return ""
+	}
+	if v, ok, err := e.pg.GetSetting(settingNotifyPublicBaseURL); err == nil && ok {
+		return strings.TrimSuffix(v, "/")
+	}
+	return ""
+}
+
+// v9ViolationCount returns the cumulative v9 gate hit count for one host across
+// all audit tool kinds (allowlist gate / DNS-tunnel / honeypot rules).
+func (e *egressAllowState) v9ViolationCount(host string) int {
+	if e == nil || e.pg == nil {
+		return 0
+	}
+	var count int
+	if err := e.pg.QueryRow(`SELECT count(*) FROM intercept_pending
+		WHERE tool_name IN ('v9_egress_gate','v9_egress_dns_tunnel','v9_egress_honeypot')
+		AND tool_input->>'host'=$1`, host).Scan(&count); err != nil {
+		log.Printf("[v9-A3-4] violation count query failed: %v", err)
+	}
+	return count
+}
+
+// v9HoneypotFire records a §37.3 honeypot-rule hit. observe mode audits +
+// alerts only (observe-first discipline); enforce mode kills the offending
+// task with attribution (§36.3) / pauses all otherwise — same routing as the
+// generic gate. Throttled per host like the gate. Audit rows carry
+// tool_name='v9_egress_honeypot' with the Pro rule id so they are separable
+// from allowlist hits in the violations API.
+func (e *egressAllowState) v9HoneypotFire(host string, mode egressallow.Mode, taskID int64, rule honeypotrules.Rule) {
+	switch mode {
+	case egressallow.ModeEnforce:
+		switch egressKillRoute(taskID) {
+		case "kill-task":
+			log.Printf("[v9-§37.3][ENFORCE] 出站目标 %q 命中蜜罐规则 %s（任务 #%d），精确终止该任务", host, rule.ID, taskID)
+			e.killTask(taskID, host)
+		default:
+			log.Printf("[v9-§37.3][ENFORCE] 出站目标 %q 命中蜜罐规则 %s（无任务归属），熔断全部任务", host, rule.ID)
+			e.pauseAll(host)
+		}
+	default:
+		log.Printf("[v9-§37.3][observe] 出站目标 %q 命中蜜罐规则 %s（仅告警，未拦截）", host, rule.ID)
+	}
+	if e.pg == nil {
+		return
+	}
+	taskIDStr := ""
+	if taskID > 0 {
+		taskIDStr = strconv.FormatInt(taskID, 10)
+	}
+	input := []byte(`{"host":"` + host + `","rule_id":"` + rule.ID + `","rule_type":"` +
+		strconv.Itoa(rule.Type) + `","mode":"` + string(mode) + `","task_id":"` + taskIDStr +
+		`","kill_route":"` + egressKillRoute(taskID) + `"}`)
+	reason := "v9-§37.3 honeypot rule [wpsec-pro " + rule.ID + "] (" + string(mode) + "): " + rule.Reason
+	if id, err := e.pg.CreateDecidedIntercept(0, 0, taskIDStr, "egress-allow", "v9_egress_honeypot", input, "denied", reason); err != nil {
+		log.Printf("[v9-§37.3] audit write failed: %v", err)
+	} else if _, uerr := e.pg.Exec(`UPDATE intercept_pending SET decision_source='baseline' WHERE id=$1`, id); uerr != nil {
+		log.Printf("[v9-§37.3] audit source stamp failed: %v", uerr)
+	}
+	// Alert: reuse the §36.5 channel fanout with a honeypot-specific summary.
+	baseURL := e.publicBaseURL()
+	taskNote := "全局路径（无任务归属）"
+	if taskID > 0 {
+		taskNote = "任务 #" + strconv.FormatInt(taskID, 10) + "（" + egressKillRoute(taskID) + "）"
+	}
+	e.v9NotifyViolation(host, mode, taskID, "蜜罐特征规则命中",
+		fmt.Sprintf("出站目标 %s 命中蜜罐特征规则 [wpsec-pro %s]：%s（mode=%s，%s）；基线汇总见 %s/api/egress/violations",
+			host, rule.ID, rule.Reason, mode, taskNote, baseURL))
+}
+
+// killTask/pauseAll indirection keeps v9HoneypotFire testable without a Server.
+func (e *egressAllowState) killTask(taskID int64, host string) {
+	if e.onKill != nil {
+		e.onKill(taskID, host)
+	}
+}
+
+func (e *egressAllowState) pauseAll(host string) {
+	if e.onPauseAll != nil {
+		e.onPauseAll(host)
+	}
+}// v9TunnelFire records a v9-A3-3 DNS-tunnel signature hit (§36.4). observe
 // mode only audits + logs (observe-first discipline); enforce mode returns
 // true so the caller rejects the script. Throttled per task+signature so a
 // tunnel retry loop cannot flood the audit chain.
@@ -591,6 +749,37 @@ func (s *Server) gateCode(ctx context.Context, code, toolName string) (bool, str
 		if s.m.egressAllow.v9TunnelFire(taskID, sigs, toolName) {
 			return true, "egress allowlist: 脚本命中 DNS 隧道签名（" + strings.Join(sigs, ",") + "），已拒绝执行（enforce）"
 		}
+	}
+	return false, ""
+}
+
+// gateURL runs the FULL-URL honeypot rule set (§37.3) at a call site that
+// knows the complete request URL (http tool). Host-level rules already ran via
+// gateHosts/checkTask; this adds the type 3/5 resource-fingerprint and keyword
+// regexes that only match with a path/query present. Mode-respecting and
+// kill-switch aware; tool-source exemption does NOT apply here — a URL-level
+// fingerprint on a whitelisted host means the request path itself carries the
+// honeypot payload, which is exactly what the rules exist to catch.
+func (s *Server) gateURL(ctx context.Context, rawURL, toolName string) (bool, string) {
+	if s == nil || s.m == nil || s.m.egressAllow == nil {
+		return false, ""
+	}
+	e := s.m.egressAllow
+	mode := e.currentMode()
+	if mode == egressallow.ModeOff || !honeypotRulesEnabled(e.pg) {
+		return false, ""
+	}
+	rule, hit := honeypotrules.MatchURL(rawURL)
+	if !hit {
+		return false, ""
+	}
+	taskID := int64(0)
+	if ctx != nil {
+		taskID = agent.RunInfoFrom(ctx).TaskID
+	}
+	e.v9HoneypotFire(rawURL, mode, taskID, rule)
+	if mode == egressallow.ModeEnforce {
+		return true, "egress allowlist: URL 命中蜜罐特征规则 [" + rule.ID + "]，已拒绝请求（enforce）"
 	}
 	return false, ""
 }

@@ -483,6 +483,11 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 			return actool.Errorf(reason), nil
 		}
 	}
+	// §37.3 蜜罐规则（完整 URL 级）：host 级规则已随 gateHosts 生效，这里补
+	// type 3/5 的资源指纹与 URL 关键词正则——它们只在带路径/参数时才命中。
+	if blocked, reason := s.gateURL(ctx, rawURL, "http"); blocked {
+		return actool.Errorf(reason), nil
+	}
 	for k, v := range spec.Headers {
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
