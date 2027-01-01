@@ -209,16 +209,19 @@ func (s *Server) mazeScanTask(taskID int64, rows []db.MazeEndpoint, now time.Tim
 			log.Printf("[maze] 信号登记失败 task=%d asset=%d: %v", taskID, f.AssetID, err)
 			continue
 		}
-		if err := s.mazeMergeExtra(f.AssetID, map[string]any{
-			"honeypot_maze": map[string]any{
-				"score":      f.Score,
-				"confidence": f.Confidence,
-				"families":   f.Families,
-				"peers":      f.Peers,
-				"digest":     f.Digest,
-				"at":         now.Unix(),
-			},
-		}); err != nil {
+	if err := s.mazeMergeExtra(f.AssetID, map[string]any{
+		"honeypot_maze": map[string]any{
+			"score":      f.Score,
+			"confidence": f.Confidence,
+			"families":   f.Families,
+			"peers":      f.Peers,
+			"digest":     f.Digest,
+			"at":         now.Unix(),
+			// §41 P3-B：达阈值登记的资产视为疑似迷宫资产，其发出的凭证
+			// 按 tainted 处理（提示纪律面），只进证据 JSON，不动表结构。
+			"tainted": true,
+		},
+	}); err != nil {
 			log.Printf("[maze] 证据写回失败 task=%d asset=%d: %v", taskID, f.AssetID, err)
 		}
 		digestByAsset[f.AssetID] = f.Digest
@@ -333,12 +336,13 @@ func (s *Server) mazeTopologyScanTask(taskID int64) int {
 }
 
 // mazeMergeTopology 只更新 assets.extra.honeypot_maze.topology，保留同对象
-// 下的 §40 形状字段（score/families/peers/digest）。
+// 下的 §40 形状字段（score/families/peers/digest）；§41 P3-B 同步置 tainted，
+// 标记该资产凭证按污染处理。
 func (s *Server) mazeMergeTopology(assetID int64, compact map[string]any) error {
 	if s == nil || s.m == nil || s.m.pg == nil || assetID <= 0 {
 		return nil
 	}
-	patch, err := json.Marshal(map[string]any{"topology": compact})
+	patch, err := json.Marshal(map[string]any{"topology": compact, "tainted": true})
 	if err != nil {
 		return err
 	}

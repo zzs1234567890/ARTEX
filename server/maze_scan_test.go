@@ -162,6 +162,22 @@ func TestMazeScannerRoundPG(t *testing.T) {
 	if evCount != 3 {
 		t.Fatalf("honeypot_maze evidence written to %d assets, want 3", evCount)
 	}
+	// §41 P3-B：达阈值登记的资产证据必须带 tainted=true（凭证按污染处理）。
+	var oneAsset int64
+	if err := pg.QueryRow(`SELECT id FROM assets WHERE id = ANY($1) AND extra ? 'honeypot_maze' LIMIT 1`, assetIDs).Scan(&oneAsset); err != nil {
+		t.Fatal(err)
+	}
+	var mazeRaw []byte
+	if err := pg.QueryRow(`SELECT extra->'honeypot_maze' FROM assets WHERE id=$1`, oneAsset).Scan(&mazeRaw); err != nil {
+		t.Fatal(err)
+	}
+	var maze map[string]any
+	if err := json.Unmarshal(mazeRaw, &maze); err != nil {
+		t.Fatal(err)
+	}
+	if maze["tainted"] != true {
+		t.Fatalf("honeypot_maze evidence must mark tainted=true (P3-B), got: %v", maze)
+	}
 
 	// 二次扫描：digest 不变 → 幂等跳过。
 	if n := s.mazeScanTask(task.ID, loadRows(), now.Add(time.Minute)); n != 0 {

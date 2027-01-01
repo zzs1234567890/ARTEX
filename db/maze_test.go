@@ -141,7 +141,7 @@ func TestMazeEndpointsQueryPG(t *testing.T) {
 	var linkedID int64
 	if err := d.QueryRow(`INSERT INTO assets(type, url, port, service_type, task_ids, extra, last_seen)
 		VALUES ('service','https://linked.invalid:8443/app',8443,'http','{}',
-		        '{"honeypot_surface":{"v":1,"at":1796000001,"st":404},"honeypot_maze":{"score":0.62,"confidence":"medium","families":["sen","tok"],"peers":4,"digest":"a1b2c3d4","at":1796000100}}'::jsonb, $1)
+		        '{"honeypot_surface":{"v":1,"at":1796000001,"st":404},"honeypot_maze":{"score":0.62,"confidence":"medium","families":["sen","tok"],"peers":4,"digest":"a1b2c3d4","at":1796000100,"tainted":true}}'::jsonb, $1)
 		RETURNING id`, time.Now()).Scan(&linkedID); err != nil {
 		t.Fatal(err)
 	}
@@ -213,6 +213,10 @@ func TestMazeEndpointsQueryPG(t *testing.T) {
 	}
 	if fams, ok := ev["families"].([]string); !ok || len(fams) != 2 {
 		t.Fatalf("unexpected families: %+v", ev["families"])
+	}
+	// §41 P3-B：tainted 必须透出到态势证据（资产凭证按污染处理）。
+	if ev["tainted"] != true {
+		t.Fatalf("maze evidence must surface tainted=true (P3-B), got: %+v", ev)
 	}
 	if d.AssetMazeEvidence(assetID) != nil {
 		t.Fatal("asset without honeypot_maze must return nil evidence")

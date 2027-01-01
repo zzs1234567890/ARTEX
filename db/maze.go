@@ -146,6 +146,7 @@ func (d *DB) AssetMazeEvidence(assetID int64) map[string]any {
 		Confidence string          `json:"confidence"`
 		Families   []string        `json:"families"`
 		Peers      int             `json:"peers"`
+		Tainted    bool            `json:"tainted"` // §41 P3-B：资产凭证按污染处理
 		Topology   json.RawMessage `json:"topology"`
 	}
 	if json.Unmarshal(raw, &m) != nil {
@@ -163,6 +164,9 @@ func (d *DB) AssetMazeEvidence(assetID int64) map[string]any {
 		out["score"] = m.Score
 		out["families"] = m.Families
 		out["peers"] = m.Peers
+	}
+	if m.Tainted {
+		out["tainted"] = true
 	}
 	if len(topology) > 0 {
 		out["topology"] = topology
