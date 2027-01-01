@@ -784,38 +784,159 @@ func (s *Server) gateURL(ctx context.Context, rawURL, toolName string) (bool, st
 	return false, ""
 }
 
+// egressViolationKind maps an audit tool_name to the short kind exposed to the
+// operator UI. Unknown tool names are dropped (the SQL IN-list already scopes).
+func egressViolationKind(toolName string) string {
+	switch strings.TrimSpace(toolName) {
+	case "v9_egress_gate":
+		return "gate"
+	case "v9_egress_honeypot":
+		return "honeypot"
+	case "v9_egress_dns_tunnel":
+		return "dns_tunnel"
+	}
+	return ""
+}
+
+// normalizeEgressAllowHost validates and normalizes a host typed into the
+// one-click allowlist action. Accepts hostnames, IPv4/IPv6 literals (bracketed
+// or bare), suffix entries (".example.com") and CIDRs — the same grammar as the
+// settings textarea — but rejects anything that could smuggle extra entries
+// (whitespace/commas/semicolons) or arbitrary junk.
+func normalizeEgressAllowHost(raw string) (string, bool) {
+	h := strings.ToLower(strings.TrimSpace(raw))
+	h = strings.TrimSuffix(h, ".")
+	if h == "" || len(h) > 253 {
+		return "", false
+	}
+	for _, c := range h {
+		ok := c == '.' || c == '-' || c == ':' || c == '/' || c == '[' || c == ']' ||
+			(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')
+		if !ok {
+			return "", false
+		}
+	}
+	return h, true
+}
+
 // getEgressViolations aggregates v9-A gate hits from intercept_pending for the
-// observe-mode false-positive baseline (§35.2): rows written by the gate carry
-// tool_name='v9_egress_gate' and tool_input={"host":...,"mode":...}. Grouped
-// per host+mode, newest first, capped at 200 groups.
+// observe/enforce false-positive baseline (§35.2): rows written by the gate
+// carry tool_name in (v9_egress_gate, v9_egress_honeypot, v9_egress_dns_tunnel).
+// Grouped per host+mode, newest first, capped at 200 groups. Each group carries
+// the kinds involved, distinct task ids, honeypot rule id and whether the host
+// is currently on the allowlist (so the operator UI can show 已加白 state).
 func (s *Server) getEgressViolations(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
 	rows, err := pg.Query(`SELECT COALESCE(tool_input->>'host',''), COALESCE(tool_input->>'mode',''),
-		count(*), max(created_at) FROM intercept_pending WHERE tool_name='v9_egress_gate'
+		count(*), max(created_at),
+		string_agg(DISTINCT tool_name, ','),
+		COALESCE(string_agg(DISTINCT NULLIF(tool_input->>'task_id',''), ','), ''),
+		COALESCE(bool_or(tool_name='v9_egress_honeypot'), false),
+		COALESCE((array_agg(NULLIF(tool_input->>'rule_id','') ORDER BY created_at DESC)
+			FILTER (WHERE NULLIF(tool_input->>'rule_id','') IS NOT NULL))[1], '')
+		FROM intercept_pending
+		WHERE tool_name IN ('v9_egress_gate','v9_egress_honeypot','v9_egress_dns_tunnel')
 		GROUP BY 1, 2 ORDER BY 4 DESC LIMIT 200`)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	defer rows.Close()
+	// Read-only membership probe: policy.Allowed has no side effects (check()
+	// would fire the violation recorder — never do that from a list endpoint).
+	var pol *egressallow.Policy
+	if s.m != nil && s.m.egressAllow != nil {
+		pol = s.m.egressAllow.policy.Load()
+	}
 	type v struct {
-		Host   string `json:"host"`
-		Mode   string `json:"mode"`
-		Count  int64  `json:"count"`
-		LastAt string `json:"last_at"`
+		Host        string   `json:"host"`
+		Mode        string   `json:"mode"`
+		Count       int64    `json:"count"`
+		LastAt      string   `json:"last_at"`
+		Kinds       []string `json:"kinds"`
+		TaskIDs     []string `json:"task_ids"`
+		Honeypot    bool     `json:"honeypot"`
+		RuleID      string   `json:"rule_id,omitempty"`
+		InAllowlist bool     `json:"in_allowlist"`
 	}
 	out := []v{}
 	for rows.Next() {
 		var x v
 		var last time.Time
-		if err := rows.Scan(&x.Host, &x.Mode, &x.Count, &last); err != nil {
+		var kindsRaw, tasksRaw string
+		if err := rows.Scan(&x.Host, &x.Mode, &x.Count, &last, &kindsRaw, &tasksRaw, &x.Honeypot, &x.RuleID); err != nil {
 			continue
 		}
 		x.LastAt = last.UTC().Format(time.RFC3339)
+		x.Kinds = []string{}
+		for _, k := range strings.Split(kindsRaw, ",") {
+			if kk := egressViolationKind(k); kk != "" {
+				x.Kinds = append(x.Kinds, kk)
+			}
+		}
+		x.TaskIDs = []string{}
+		for _, t := range strings.Split(tasksRaw, ",") {
+			if t = strings.TrimSpace(t); t != "" {
+				x.TaskIDs = append(x.TaskIDs, t)
+			}
+		}
+		x.InAllowlist = x.Host != "" && pol != nil && pol.Allowed(x.Host)
 		out = append(out, x)
 	}
 	writeJSON(w, 200, map[string]any{"violations": out, "total": len(out)})
+}
+
+// addEgressAllowHost is the one-click whitelist action behind the egress
+// violations page: appends ONE normalized host to egress_allow_hosts
+// (idempotent — an existing entry is never duplicated) and hot-rebuilds the
+// policy. It only ever adds; removing is still done in the settings textarea.
+func (s *Server) addEgressAllowHost(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req struct {
+		Host string `json:"host"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "invalid request body")
+		return
+	}
+	host, ok := normalizeEgressAllowHost(req.Host)
+	if !ok {
+		writeErr(w, 400, "host 不合法（只允许单个主机名/IP/后缀/CIDR，不含空白或逗号）")
+		return
+	}
+	cur, _, _ := pg.GetSetting(settingEgressAllowHosts)
+	hosts := []string{}
+	exists := false
+	for _, f := range strings.FieldsFunc(cur, func(r rune) bool {
+		return r == ',' || r == '\n' || r == ' ' || r == '\t' || r == ';'
+	}) {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		if strings.EqualFold(f, host) {
+			exists = true
+		}
+		hosts = append(hosts, f)
+	}
+	if !exists {
+		hosts = append(hosts, host)
+	}
+	next := strings.Join(hosts, ",")
+	if next != cur {
+		if err := pg.SetSetting(settingEgressAllowHosts, next); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if s.m != nil && s.m.egressAllow != nil {
+			s.m.egressAllow.rebuildEgressAllow()
+		}
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "host": host, "already": exists, "hosts": next})
 }

@@ -407,3 +407,41 @@ func TestV9GateURLHoneypotRule(t *testing.T) {
 		t.Fatal("off mode must not block")
 	}
 }
+
+func TestEgressViolationKind(t *testing.T) {
+	cases := map[string]string{
+		"v9_egress_gate":       "gate",
+		"v9_egress_honeypot":   "honeypot",
+		"v9_egress_dns_tunnel": "dns_tunnel",
+		"v9_other":             "",
+		"":                     "",
+	}
+	for in, want := range cases {
+		if got := egressViolationKind(in); got != want {
+			t.Errorf("egressViolationKind(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestNormalizeEgressAllowHost(t *testing.T) {
+	ok := map[string]string{
+		"GitHub.com":       "github.com",
+		"  pypi.org  ":     "pypi.org",
+		".example.com":     ".example.com",
+		"10.0.0.0/8":       "10.0.0.0/8",
+		"127.0.0.1:8080":   "127.0.0.1:8080",
+		"registry.npmjs.org.": "registry.npmjs.org",
+	}
+	for in, want := range ok {
+		got, valid := normalizeEgressAllowHost(in)
+		if !valid || got != want {
+			t.Errorf("normalizeEgressAllowHost(%q) = (%q,%v), want (%q,true)", in, got, valid, want)
+		}
+	}
+	bad := []string{"", "   ", "a.com,b.com", "a.com b.com", "evil.com/path?x=1", "a.com;b.com", "中文.com", "a\"b.com"}
+	for _, in := range bad {
+		if got, valid := normalizeEgressAllowHost(in); valid {
+			t.Errorf("normalizeEgressAllowHost(%q) = (%q,true), want invalid", in, got)
+		}
+	}
+}

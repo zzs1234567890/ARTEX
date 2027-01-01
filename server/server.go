@@ -986,6 +986,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/intercept/history", s.interceptHistory)
 	// v9-A 出站 allowlist 违规汇总（observe 误报基线收集，§35.2）
 	mux.HandleFunc("GET /api/egress/violations", s.getEgressViolations)
+	// 出站违规页「一键加白」：向 egress_allow_hosts 追加单个 host 并热重建
+	mux.HandleFunc("POST /api/egress/allowlist", s.addEgressAllowHost)
 	mux.HandleFunc("GET /api/intercept/history/{id}", s.interceptDetail)
 	mux.HandleFunc("GET /api/intercept/history/{id}/execution", s.interceptExecution)
 	mux.HandleFunc("GET /api/intercept/task/{taskID}", s.interceptListTaskItems)

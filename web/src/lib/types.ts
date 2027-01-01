@@ -1651,3 +1651,16 @@ export interface InterceptExecution {
   seq: number;
   items: Activity[];
 }
+
+// 出站违规聚合行（v9 出站闸口 / 蜜罐特征规则 / DNS 隧道签名），按 host+mode 聚合。
+export interface EgressViolation {
+  host: string;
+  mode: string; // observe | enforce
+  count: number;
+  last_at: string;
+  kinds: Array<"gate" | "honeypot" | "dns_tunnel">;
+  task_ids: string[];
+  honeypot: boolean;
+  rule_id?: string;
+  in_allowlist: boolean;
+}

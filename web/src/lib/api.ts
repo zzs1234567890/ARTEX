@@ -32,6 +32,7 @@ import type {
   DeleteTaskOptions,
   DeleteTaskResult,
   Edge,
+  EgressViolation,
   EvidenceBodyPreview,
   ExplorationNodePage,
   ExplorationNodeQuery,
@@ -1254,6 +1255,13 @@ export const api = {
     post(`/tasks/${taskId}/target-honeypots/${riskId}/isolate`, basis ? { basis } : undefined),
   resolveTargetHoneypot: (taskId: string | number, riskId: number) =>
     post(`/tasks/${taskId}/target-honeypots/${riskId}/resolve`),
+
+  // ---- 出站违规（v9 出站闸口 / 蜜罐特征规则 / DNS 隧道签名）----
+  egressViolations: () =>
+    get<{ violations: EgressViolation[] }>("/egress/violations").then((r) => arr(r.violations)),
+  // 一键加白：向 egress_allow_hosts 追加单个 host 并热重建闸口（幂等）
+  allowEgressHost: (host: string) =>
+    post<{ ok: boolean; host: string; already: boolean; hosts: string }>("/egress/allowlist", { host }),
 
   // ---- intercept tool-config (全局工具拦截范围) ----
   interceptGetToolConfig: async (): Promise<{ enabled_tools: string[] }> => {
