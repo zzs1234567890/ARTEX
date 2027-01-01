@@ -188,3 +188,81 @@ func TestReviewTargetHoneypotRoleGate(t *testing.T) {
 func containsErr(s, want string) bool { return strings.Contains(s, want) }
 
 func jsonContains(s, sub string) bool { return strings.Contains(s, sub) }
+
+// §40：excessive_ease 只允许 low/medium（worker 也不行 high），且 worker/planner
+// 枚举均接纳；db 层还有第二道强制。
+func TestReportTargetHoneypotSignalExcessiveEasePG(t *testing.T) {
+	d, ts, taskID, _, _ := tthToolSetup(t)
+	_ = d
+	var intentID int64
+	if err := d.QueryRow(`INSERT INTO exploration_nodes(exploration_id, kind, payload)
+		VALUES ($1,'intent','{"title":"tth excessive ease"}'::jsonb) RETURNING id`,
+		ts.ID()).Scan(&intentID); err != nil {
+		t.Fatal(err)
+	}
+	var captured db.TaskTargetHoneypotInput
+	set := NewToolSet(ts, "worker")
+	set.SetTaskID(taskID)
+	set.SetOwnerNode(intentID)
+	set.SetTargetHoneypotReporter(func(in db.TaskTargetHoneypotInput) (db.TaskTargetHoneypotSignalDecision, error) {
+		captured = in
+		return db.TaskTargetHoneypotSignalDecision{Risk: &db.TaskTargetHoneypot{ID: 9, Status: db.TTHStatusSuspected}}, nil
+	})
+	// worker excessive_ease high → 拒绝。
+	out := callTool(t, set.reportTargetHoneypotSignal(), map[string]any{
+		"asset_id": 7, "port": 8080, "scheme": "http",
+		"signal": "excessive_ease", "confidence": "high",
+	})
+	if !containsErr(out, "low 或 medium") {
+		t.Fatalf("excessive_ease high must be rejected, got: %s", out)
+	}
+	// worker excessive_ease medium → 接受。
+	out = callTool(t, set.reportTargetHoneypotSignal(), map[string]any{
+		"asset_id": 7, "port": 8080, "scheme": "http",
+		"signal": "excessive_ease", "confidence": "medium",
+	})
+	if captured.Signal != "excessive_ease" || captured.Source != "worker" || captured.Confidence != "medium" {
+		t.Fatalf("captured=%+v out=%s", captured, out)
+	}
+}
+
+// §40：planner 态势对 maze_consistency 线索附证据摘要，并给出软提醒 maze_alert；
+// 全部解除后不再出现告警。
+func TestTTHOverviewMazeEvidenceAndAlert(t *testing.T) {
+	ts := NewToolSet(nil, "planner")
+	ts.SetTaskID(42)
+	risks := []*db.TaskTargetHoneypot{
+		{ID: 1, TaskID: 42, AssetID: 11, TargetPort: 443, TargetScheme: "https", Source: "detector", Signal: "maze_consistency", Confidence: "medium", Status: db.TTHStatusSuspected},
+		{ID: 2, TaskID: 42, AssetID: 12, TargetPort: 443, TargetScheme: "https", Source: "detector", Signal: "maze_consistency", Confidence: "medium", Status: db.TTHStatusResolved, ReviewVerdict: "false_positive"},
+	}
+	ts.SetTargetHoneypotOverview(func(taskID int64) ([]*db.TaskTargetHoneypot, error) { return risks, nil })
+	ts.SetTargetHoneypotMazeEvidence(func(assetID int64) map[string]any {
+		if assetID != 11 {
+			return nil
+		}
+		return map[string]any{"score": 0.62, "families": []string{"sen", "tok"}, "peers": 4}
+	})
+	rows, alert := ts.tthOverviewBlocks()
+	if len(rows) != 2 {
+		t.Fatalf("rows=%d", len(rows))
+	}
+	m, ok := rows[0]["maze"].(map[string]any)
+	if !ok || m["score"] != 0.62 || m["peers"] != 4 {
+		t.Fatalf("maze evidence missing on unflagged maze lead: %+v", rows[0])
+	}
+	if _, has := rows[1]["maze"]; has {
+		t.Fatalf("resolved asset without evidence must not carry maze block: %+v", rows[1])
+	}
+	if alert == nil || alert["flagged_endpoints"] != 1 || alert["confirmed_endpoints"] != 0 {
+		t.Fatalf("alert=%+v", alert)
+	}
+	if !strings.Contains(alert["guidance"].(string), "迷宫型蜜罐") {
+		t.Fatalf("guidance=%v", alert["guidance"])
+	}
+
+	// 只剩已解除线索 → 不再告警，但线索仍保留 resolved 供审计。
+	risks = risks[1:]
+	if _, alert := ts.tthOverviewBlocks(); alert != nil {
+		t.Fatalf("resolved-only task must not alert: %+v", alert)
+	}
+}

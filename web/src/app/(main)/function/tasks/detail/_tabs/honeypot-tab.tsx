@@ -52,6 +52,18 @@ const SOURCE_LABEL: Record<string, string> = {
   worker: "Worker",
 };
 
+const SIGNAL_LABEL: Record<string, string> = {
+  maze_consistency: "迷宫同源特征",
+  excessive_ease: "过度顺利",
+  inconsistent_service: "跨服务矛盾",
+  deception_fingerprint: "欺骗指纹",
+  interaction_trap: "交互陷阱",
+  malicious_file_delivery: "恶意文件投放",
+  corroborated_behavior: "行为佐证",
+  service_observation: "服务观察",
+  operator_review: "人工复核",
+};
+
 const VERDICT_LABEL: Record<string, string> = {
   confirmed: "核验：确认",
   false_positive: "核验：误报",
@@ -157,7 +169,7 @@ function Row({
               )}
             </div>
             <span className="truncate text-xs text-muted-foreground" title={r.signal}>
-              {SOURCE_LABEL[r.source] ?? r.source} · {r.signal}
+              {SOURCE_LABEL[r.source] ?? r.source} · {SIGNAL_LABEL[r.signal] ?? r.signal}
             </span>
           </div>
         </button>
@@ -183,7 +195,9 @@ function Row({
             <dt className="font-medium">置信度</dt>
             <dd>{r.confidence}</dd>
             <dt className="font-medium">信号详情</dt>
-            <dd className="whitespace-pre-wrap break-all">{r.signal}</dd>
+            <dd className="whitespace-pre-wrap break-all">
+              {SIGNAL_LABEL[r.signal] ? `${SIGNAL_LABEL[r.signal]}（${r.signal}）` : r.signal}
+            </dd>
             <dt className="font-medium">处置依据</dt>
             <dd className="whitespace-pre-wrap break-all">{r.verification_basis || "—"}</dd>
             <dt className="font-medium">拦截规则</dt>

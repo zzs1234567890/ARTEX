@@ -1420,7 +1420,8 @@ CREATE TABLE IF NOT EXISTS task_target_honeypots (
     signal               TEXT NOT NULL CHECK (signal IN (
                              'operator_review','deception_fingerprint','interaction_trap',
                              'malicious_file_delivery','inconsistent_service',
-                             'corroborated_behavior','service_observation')),
+                             'corroborated_behavior','service_observation',
+                             'maze_consistency','excessive_ease')),
     confidence           TEXT NOT NULL CHECK (confidence IN ('low','medium','high')),
     status               TEXT NOT NULL DEFAULT 'suspected'
                          CHECK (status IN ('suspected','avoided','isolated','resolved')),
@@ -1435,6 +1436,16 @@ CREATE TABLE IF NOT EXISTS task_target_honeypots (
 );
 CREATE INDEX IF NOT EXISTS idx_tth_task ON task_target_honeypots(task_id);
 CREATE INDEX IF NOT EXISTS idx_tth_status ON task_target_honeypots(task_id, status);
+
+-- §40（v12）：迷宫型蜜罐信号包 —— 追加两个信号标签（maze_consistency / excessive_ease）。
+-- 既有内联 CHECK 为匿名列约束（PG 自动命名 task_target_honeypots_signal_check）；
+-- 先 DROP IF EXISTS 再 ADD，每次启动幂等重放。
+ALTER TABLE task_target_honeypots DROP CONSTRAINT IF EXISTS task_target_honeypots_signal_check;
+ALTER TABLE task_target_honeypots ADD CONSTRAINT task_target_honeypots_signal_check CHECK (signal IN (
+    'operator_review','deception_fingerprint','interaction_trap',
+    'malicious_file_delivery','inconsistent_service',
+    'corroborated_behavior','service_observation',
+    'maze_consistency','excessive_ease'));
 DROP TRIGGER IF EXISTS trg_tth_upd ON task_target_honeypots;
 CREATE TRIGGER trg_tth_upd BEFORE UPDATE ON task_target_honeypots
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();

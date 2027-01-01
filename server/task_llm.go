@@ -601,6 +601,10 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 			return s.m.pg.ListTaskTargetHoneypots(taskID)
 		},
 	)
+	// §40：迷宫线索证据摘要（assets.extra.honeypot_maze）→ planner 态势/核验子意图。
+	pl.SetTargetHoneypotMazeEvidence(func(assetID int64) map[string]any {
+		return s.m.pg.AssetMazeEvidence(assetID)
+	})
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	pl.SetWebSearch(s.webSearchFor("planner"))
 	pl.SetConstraintInject(s.constraintInjectPlanner) // 操作约束注入 planner(可配置,默认开)

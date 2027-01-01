@@ -186,7 +186,7 @@ func validTTHSignal(v string) bool {
 	switch v {
 	case "operator_review", "deception_fingerprint", "interaction_trap",
 		"malicious_file_delivery", "inconsistent_service", "corroborated_behavior",
-		"service_observation":
+		"service_observation", "maze_consistency", "excessive_ease":
 		return true
 	}
 	return false
@@ -217,6 +217,22 @@ func normalizeTTHInput(in TaskTargetHoneypotInput) (TaskTargetHoneypotInput, err
 	}
 	if !validTTHConfidence(in.Confidence) {
 		return in, fmt.Errorf("%w: invalid confidence", ErrTaskTargetHoneypotInvalid)
+	}
+	// §40 信号来源纪律（db 层强制，不靠 prompt）：
+	//   - maze_consistency 只能由自动扫描器（detector）登记；
+	//   - excessive_ease 只能由 worker/planner(operator) 观测上报，且 ≤medium。
+	switch in.Signal {
+	case "maze_consistency":
+		if in.Source != "detector" {
+			return in, fmt.Errorf("%w: maze_consistency only accepts detector source", ErrTaskTargetHoneypotInvalid)
+		}
+	case "excessive_ease":
+		if in.Source != "worker" && in.Source != "operator" {
+			return in, fmt.Errorf("%w: excessive_ease only accepts worker or operator source", ErrTaskTargetHoneypotInvalid)
+		}
+		if in.Confidence == "high" {
+			return in, fmt.Errorf("%w: excessive_ease confidence must be low or medium", ErrTaskTargetHoneypotInvalid)
+		}
 	}
 	return in, nil
 }
@@ -347,7 +363,17 @@ func recordTTH(q interface {
 		    isolated_at = CASE WHEN task_target_honeypots.status='resolved' THEN NULL
 		                       ELSE task_target_honeypots.isolated_at END,
 		    resolved_at = CASE WHEN task_target_honeypots.status='resolved' THEN NULL
-		                       ELSE task_target_honeypots.resolved_at END
+		                       ELSE task_target_honeypots.resolved_at END,
+		    -- §40：复活即一次全新观测——清空上一轮的核验派发/裁决留痕，
+		    -- 否则 auto_verify 会因 verification_intent_id 非空而永远为 false。
+		    verification_intent_id = CASE WHEN task_target_honeypots.status='resolved' THEN NULL
+		                                  ELSE task_target_honeypots.verification_intent_id END,
+		    verification_at = CASE WHEN task_target_honeypots.status='resolved' THEN NULL
+		                           ELSE task_target_honeypots.verification_at END,
+		    reviewed_at = CASE WHEN task_target_honeypots.status='resolved' THEN NULL
+		                       ELSE task_target_honeypots.reviewed_at END,
+		    review_verdict = CASE WHEN task_target_honeypots.status='resolved' THEN NULL
+		                          ELSE task_target_honeypots.review_verdict END
 		WHERE task_target_honeypots.status='resolved'
 		   OR (task_target_honeypots.status NOT IN ('avoided','isolated') AND (
 		      task_target_honeypots.intent_id IS DISTINCT FROM COALESCE(NULLIF(EXCLUDED.intent_id,0), task_target_honeypots.intent_id)

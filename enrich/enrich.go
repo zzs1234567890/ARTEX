@@ -25,6 +25,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/honeydetect"
+	"github.com/Autumn-27/artex/mazedetect"
 
 	"github.com/miekg/dns"
 	"github.com/projectdiscovery/dnsx/libs/dnsx"
@@ -373,6 +374,25 @@ func (e *Engine) doHTTP(id int64, rawURL string) {
 		return
 	}
 	e.scoreHoneypot(assetID, statusCode, resp.Header, title, body)
+	// §40（v12）：顺手抽一份紧凑的迷宫指纹（只存哈希/形状，≤2KB），供服务端
+	// mazeScanner 做跨端点同源分析。始终采集（不受 maze_detect_enabled 影响），
+	// 这样扫描器观察期后才开闸也能直接回算历史资产。
+	e.recordMazeSurface(assetID, statusCode, resp.Header, body)
+}
+
+// recordMazeSurface 把一次已验证 TLS 的 HTTP 响应抽成 honeypot_surface 写进
+// assets.extra。非文本响应/写库失败只跳过或记日志，绝不影响富化主流程。
+func (e *Engine) recordMazeSurface(id int64, status int, headers http.Header, body []byte) {
+	if id0(id) || e.as == nil {
+		return
+	}
+	surface := mazedetect.Extract(status, headers, body, time.Now())
+	if surface == nil {
+		return
+	}
+	if err := e.as.MergeExtra(id, map[string]any{"honeypot_surface": surface}); err != nil {
+		log.Printf("[enrich] maze surface 写回失败 asset=%d: %v", id, err)
+	}
 }
 
 // scoreHoneypot runs the L1 static detector over the probe result and, on any

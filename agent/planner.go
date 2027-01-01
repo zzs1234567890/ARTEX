@@ -35,6 +35,8 @@ type Planner struct {
 	tthReview   func(taskID, riskID, verificationIntentID int64, verdict string) (*db.TaskTargetHoneypot, error)
 	tthDispatch func(riskID, intentID int64) error
 	tthOverview func(taskID int64) ([]*db.TaskTargetHoneypot, error)
+	// §40：迷宫线索证据摘要（assets.extra.honeypot_maze → 核验子意图可见）。
+	tthMazeEvidence func(assetID int64) map[string]any
 	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
 	proxyCACert       string                                 // recording proxy's CA cert path (HTTPS verify)
 	webSearch         WebSearchOpts                          // web_search tool backend selection (off by default)
@@ -137,6 +139,11 @@ func (p *Planner) SetTargetHoneypotCallbacks(
 	overview func(taskID int64) ([]*db.TaskTargetHoneypot, error),
 ) {
 	p.tthReporter, p.tthReview, p.tthDispatch, p.tthOverview = reporter, review, dispatch, overview
+}
+
+// SetTargetHoneypotMazeEvidence 接线 §40 迷宫线索证据摘要回调（nil = 不附摘要）。
+func (p *Planner) SetTargetHoneypotMazeEvidence(fn func(assetID int64) map[string]any) {
+	p.tthMazeEvidence = fn
 }
 
 // renderPlannerTodos formats the persistent planning todo for injection into the
@@ -409,6 +416,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.SetTargetHoneypotReviewReporter(p.tthReview)
 	tsx.SetTargetHoneypotDispatch(p.tthDispatch)
 	tsx.SetTargetHoneypotOverview(p.tthOverview)
+	tsx.SetTargetHoneypotMazeEvidence(p.tthMazeEvidence)
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}

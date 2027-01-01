@@ -32,6 +32,18 @@ const SOURCE_LABEL: Record<string, string> = {
   operator: "人工",
 };
 
+const SIGNAL_LABEL: Record<string, string> = {
+  maze_consistency: "迷宫同源特征",
+  excessive_ease: "过度顺利",
+  inconsistent_service: "跨服务矛盾",
+  deception_fingerprint: "欺骗指纹",
+  interaction_trap: "交互陷阱",
+  malicious_file_delivery: "恶意文件投放",
+  corroborated_behavior: "行为佐证",
+  service_observation: "服务观察",
+  operator_review: "人工复核",
+};
+
 const VERDICT_LABEL: Record<string, string> = {
   confirmed: "核验：确认",
   false_positive: "核验：误报",
@@ -210,7 +222,9 @@ export default function HoneypotOverviewPage() {
                     <TableCell>
                       <div className="flex flex-col gap-0.5">
                         <span className="text-xs">{SOURCE_LABEL[r.source] ?? r.source}</span>
-                        <span className="text-[11px] text-muted-foreground">{r.signal}</span>
+                        <span className="text-[11px] text-muted-foreground" title={r.signal}>
+                          {SIGNAL_LABEL[r.signal] ?? r.signal}
+                        </span>
                       </div>
                     </TableCell>
                     <TableCell>

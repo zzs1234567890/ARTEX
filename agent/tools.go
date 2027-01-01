@@ -90,6 +90,7 @@ type ToolSet struct {
 	targetHoneypotReviewReporter func(taskID, riskID, verificationIntentID int64, verdict string) (*db.TaskTargetHoneypot, error)
 	targetHoneypotDispatch      func(riskID, intentID int64) error
 	targetHoneypotOverview      func(taskID int64) ([]*db.TaskTargetHoneypot, error)
+	targetHoneypotMazeEvidence  func(assetID int64) map[string]any
 	// notify, if set, wakes the task's planner after a graph change that should be
 	// re-planned promptly (currently: a new hint). nil = no wake (the hint is still
 	// stored and read on the next round triggered by other events). debounced.
@@ -248,6 +249,11 @@ func (t *ToolSet) SetTargetHoneypotDispatch(fn func(riskID, intentID int64) erro
 // SetTargetHoneypotOverview 接线 §37.2 态势线索清单（planner graph_overview）。
 func (t *ToolSet) SetTargetHoneypotOverview(fn func(taskID int64) ([]*db.TaskTargetHoneypot, error)) {
 	t.targetHoneypotOverview = fn
+}
+
+// SetTargetHoneypotMazeEvidence 接线 §40 迷宫线索证据摘要（读 assets.extra.honeypot_maze）。
+func (t *ToolSet) SetTargetHoneypotMazeEvidence(fn func(assetID int64) map[string]any) {
+	t.targetHoneypotMazeEvidence = fn
 }
 
 // SetOwnerNode sets the exploration node that writes anchor to (worker: its
@@ -588,8 +594,11 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	}
 	// 蜜罐线索清单（§37.2）：任务级 suspected 线索 + auto_verify 标志，让 planner
 	// 每轮能看到待核验线索并派发离线核验子意图。回调未接线时不出键。
-	if th := t.tthOverviewBlock(); len(th) > 0 {
+	if th, mazeAlert := t.tthOverviewBlocks(); len(th) > 0 {
 		out["honeypot_risks"] = th
+		if mazeAlert != nil {
+			out["maze_alert"] = mazeAlert
+		}
 	}
 	return out
 }
