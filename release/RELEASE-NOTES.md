@@ -281,3 +281,11 @@ d0ac27c9f1ff3c840d7ddc0e126be2bdfbe001693ae9d340cbf3c47a5900cc69
 - **通道 C 核验闭环**：状态机 CHECK 迁移加两信号、复活清核验留痕；态势附 `maze{score,families,peers}` 与软提醒 `maze_alert`；蜜罐 UI 增加中文信号标签。
 - **验证**：`go build`（含 `-tags embedui`）/ `go vet` / `tsc` 通过；86 主机真实语料回放两种策略 0 命中 ≥0.40；db 9/9、server/agent 迷宫与回归全绿；真实部署端到端 30s 首轮命中 3 合成端点（score=1.00 high、digest=951e7412、API/UI/隔离止损均验证），90s 二次幂等 0 新写。测试数据已清理，开关恢复 `false`。
 - **交付说明**：`release/变更说明-v25-迷宫型蜜罐信号包.md`；工作二进制 SHA256 = `49cdf73f5d90a689ba0a4e7848e5b8ece367b89e2a77c34be32c8aacefc0261a`（见 SHA256-v25.txt，旧版备份 `artex.exe.bak-v24`）。
+
+## v26（0.3.15-antihoneypot.26）— §41 P1 线索链拓扑通道（2027-01-01）
+
+- **新包 `mazegraph`**：只读任务图序列化与 `L/B/C/T/G/R` 六指标纯函数；门槛 `资产≥3 ∧ L≥8 ∧ B≤1.15 ∧ C=0 ∧ (T≥2∨G≥0.6)`；`confidence=medium`；稳定 `digest=t1:…` 不含时间戳。`T` 只认结构性截断标记，`G` 只用已上报凭证，避免自由文本猜测与主动试凭证。
+- **新信号 `maze_topology`**：CHECK 幂等迁移 + `source=detector` 硬约束 + `auto_verify=true`；扫描器新增 `maze_topology_enabled`（默认 `false`，且受 `maze_detect_enabled` 总闸控制），写 `assets.extra.honeypot_maze.topology`，同 digest 幂等、`resolved` 同 digest 不复活、链增长 digest 变化复活。
+- **态势与 UI**：`maze_alert` 合并两类迷宫线索（仍软提醒）；证据附 `{L,B,C,T,G,R,chain_nodes}`；核验 prompt 增「真实大内网 vs 无出口 tarpit」区分；两个蜜罐页 `SIGNAL_LABEL` 增 `maze_topology → 迷宫线索链`。
+- **验证**：`go build`（含 `-tags embedui`）/ `go vet` / 前端静态导出全通过；真实 PG + v26 服务注入 10 跳合成链，30s 首轮登记 `L=10 B=0.90 C=0.00 T=2 R=0.90 digest=t1:dbd36b45ec1a`，任务与总览 API 均返回该线索，90s 二次扫描 0 新写；测试数据已清理、两开关恢复 `false`。
+- **交付说明**：`release/变更说明-v26-线索链拓扑通道.md`；工作二进制 SHA256 = `f85cc82f3c97bc9859f68cbc18896c76cc3d37e5574003eda79caef35beec451`（见 SHA256-v26.txt，旧版备份 `artex.exe.bak-v25`）。

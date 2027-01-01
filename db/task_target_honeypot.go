@@ -186,7 +186,7 @@ func validTTHSignal(v string) bool {
 	switch v {
 	case "operator_review", "deception_fingerprint", "interaction_trap",
 		"malicious_file_delivery", "inconsistent_service", "corroborated_behavior",
-		"service_observation", "maze_consistency", "excessive_ease":
+		"service_observation", "maze_consistency", "excessive_ease", "maze_topology":
 		return true
 	}
 	return false
@@ -218,13 +218,13 @@ func normalizeTTHInput(in TaskTargetHoneypotInput) (TaskTargetHoneypotInput, err
 	if !validTTHConfidence(in.Confidence) {
 		return in, fmt.Errorf("%w: invalid confidence", ErrTaskTargetHoneypotInvalid)
 	}
-	// §40 信号来源纪律（db 层强制，不靠 prompt）：
-	//   - maze_consistency 只能由自动扫描器（detector）登记；
+	// §40/§41 信号来源纪律（db 层强制，不靠 prompt）：
+	//   - maze_consistency / maze_topology 只能由自动扫描器（detector）登记；
 	//   - excessive_ease 只能由 worker/planner(operator) 观测上报，且 ≤medium。
 	switch in.Signal {
-	case "maze_consistency":
+	case "maze_consistency", "maze_topology":
 		if in.Source != "detector" {
-			return in, fmt.Errorf("%w: maze_consistency only accepts detector source", ErrTaskTargetHoneypotInvalid)
+			return in, fmt.Errorf("%w: %s only accepts detector source", ErrTaskTargetHoneypotInvalid, in.Signal)
 		}
 	case "excessive_ease":
 		if in.Source != "worker" && in.Source != "operator" {

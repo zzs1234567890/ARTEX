@@ -266,3 +266,44 @@ func TestTTHOverviewMazeEvidenceAndAlert(t *testing.T) {
 		t.Fatalf("resolved-only task must not alert: %+v", alert)
 	}
 }
+
+// §41 P1：maze_topology 线索附 topology 摘要，并与 maze_consistency 合并 maze_alert。
+func TestTTHOverviewTopologyEvidenceAndAlert(t *testing.T) {
+	ts := NewToolSet(nil, "planner")
+	ts.SetTaskID(43)
+	risks := []*db.TaskTargetHoneypot{
+		{ID: 1, TaskID: 43, AssetID: 21, TargetPort: 443, TargetScheme: "https", Source: "detector", Signal: "maze_topology", Confidence: "medium", Status: db.TTHStatusSuspected},
+		{ID: 2, TaskID: 43, AssetID: 22, TargetPort: 443, TargetScheme: "https", Source: "detector", Signal: "maze_consistency", Confidence: "medium", Status: db.TTHStatusSuspected},
+		{ID: 3, TaskID: 43, AssetID: 23, TargetPort: 443, TargetScheme: "https", Source: "detector", Signal: "maze_topology", Confidence: "medium", Status: db.TTHStatusResolved, ReviewVerdict: "false_positive"},
+	}
+	ts.SetTargetHoneypotOverview(func(taskID int64) ([]*db.TaskTargetHoneypot, error) { return risks, nil })
+	ts.SetTargetHoneypotMazeEvidence(func(assetID int64) map[string]any {
+		switch assetID {
+		case 21:
+			return map[string]any{
+				"peers": 3,
+				"topology": map[string]any{
+					"L": 10, "B": 0.9, "C": 0.0, "T": 2, "G": 0.0, "R": 0.1,
+					"chain_nodes": []string{"101", "102"}, "digest": "t1:abc",
+				},
+			}
+		case 22:
+			return map[string]any{"score": 0.8, "families": []string{"sen", "tok"}, "peers": 4}
+		}
+		return nil
+	})
+	rows, alert := ts.tthOverviewBlocks()
+	if len(rows) != 3 {
+		t.Fatalf("rows=%d", len(rows))
+	}
+	topo, ok := rows[0]["topology"].(map[string]any)
+	if !ok || topo["L"] != 10 || topo["T"] != 2 || topo["digest"] != "t1:abc" || topo["peers"] != 3 {
+		t.Fatalf("topology evidence missing: %+v", rows[0])
+	}
+	if _, has := rows[2]["topology"]; has {
+		t.Fatalf("resolved asset must not carry topology block: %+v", rows[2])
+	}
+	if alert == nil || alert["flagged_endpoints"] != 2 || alert["confirmed_endpoints"] != 0 {
+		t.Fatalf("merged maze_alert want 2 flagged, got %+v", alert)
+	}
+}

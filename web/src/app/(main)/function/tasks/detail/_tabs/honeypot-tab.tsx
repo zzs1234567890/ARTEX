@@ -54,6 +54,7 @@ const SOURCE_LABEL: Record<string, string> = {
 
 const SIGNAL_LABEL: Record<string, string> = {
   maze_consistency: "迷宫同源特征",
+  maze_topology: "迷宫线索链",
   excessive_ease: "过度顺利",
   inconsistent_service: "跨服务矛盾",
   deception_fingerprint: "欺骗指纹",

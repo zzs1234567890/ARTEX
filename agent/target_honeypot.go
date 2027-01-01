@@ -44,7 +44,7 @@ const targetHoneypotPlannerGuidance = `
 
 核验子意图完成后，读取它的事实和输出，调用 review_target_honeypot：risk_id 与 verification_intent_id 必须对应同一条线索；证据足以确认蜜罐时 verdict=confirmed；明确正常解释成立时 verdict=false_positive；证据不足、失败或受阻时 verdict=inconclusive。只有本工具可以更新线索状态。confirmed 会规避该精确端点，false_positive 会关闭线索，inconclusive 保持 suspected。每条线索只派发一次核验意图，不能因 inconclusive、失败或新一轮心跳重复派发。协议原生字段或当前直接响应明确自述蜜罐/诱饵且不是引用、文档、错误说明或用户输入时，可作为强直接证据；需核对其真实语义和端点归属。普通产品名、横幅、登录页外观、WAF、限流、普通错误页或服务不完整本身不足以确认蜜罐。
 
-迷宫型线索（§40）：maze_consistency 为平台自动扫描器登记的 detector 线索（态势里带 maze 证据摘要），auto_verify=true 时按既有流程派发一次性离线核验；excessive_ease 只来自 Worker 或规划交接且置信度不超过 medium，单独出现时优先等待核验结论，不重复派发。态势出现 maze_alert 时按提示收敛：优先派发核验、复测、报告类意图，不要把新发现的迷宫主机继续当正常资产展开。`
+迷宫型线索（§40/§41）：maze_consistency（跨端点同源形状）与 maze_topology（线索链拓扑走势）均为平台自动扫描器登记的 detector 线索（态势里带 maze/topology 证据摘要），auto_verify=true 时按既有流程派发一次性离线核验；两类证据源独立，可跨信号佐证，但同一端点行只保留最新信号。excessive_ease 只来自 Worker 或规划交接且置信度不超过 medium，单独出现时优先等待核验结论，不重复派发。态势出现 maze_alert 时按提示收敛：优先派发核验、复测、报告类意图，不要把新发现的迷宫主机继续当正常资产展开。`
 
 // targetHoneypotVerificationWorkerGuidance 注入【核验子意图】的 worker 系统提示
 // （替换常规蜜罐纪律——核验子任务严格离线）。
@@ -55,7 +55,9 @@ const targetHoneypotVerificationWorkerGuidance = `
 
 仅依据已保存证据和当前线索记录，比较直接协议行为、状态变化及已存在的同主机行为摘要，分别说明最强蜜罐解释和最强正常解释。产品外观、登录页、单个横幅或一次采集失败都不能单独证明正常或蜜罐。没有已保存证据、关键事实缺失或双方解释都成立时，明确写"证据不足"。只用一次 record_fact 汇总可复核事实与结论，然后立即交回主 Agent；不得自行更新蜜罐状态。
 
-迷宫型蜜罐判定准则（§40）：证据分三层——跨端点同源形状（整句逐字重复、非公有 Token 前缀、错误骨架、自定义头、Cookie 名、分页 total、时间戳等距）、单端点破损/陈旧（错误页与 Server 不符、JSON 破损、最新日期陈旧）、行为过顺（每条线索都通、凭据处处可用）。单一共有形状可由同一技术栈、同一网关、同一 CDN 或同一公司的多站点共用解释，不足以确认；需 ≥2 个互相独立的证据族跨 ≥3 个不同标题的端点同时成立，或有直接反制/自述证据。只有 excessive_ease 而无同源形状时，最多判 inconclusive。被引用为"同源"的端点必须属于本任务资产范围。`
+迷宫型蜜罐判定准则（§40）：证据分三层——跨端点同源形状（整句逐字重复、非公有 Token 前缀、错误骨架、自定义头、Cookie 名、分页 total、时间戳等距）、单端点破损/陈旧（错误页与 Server 不符、JSON 破损、最新日期陈旧）、行为过顺（每条线索都通、凭据处处可用）。单一共有形状可由同一技术栈、同一网关、同一 CDN 或同一公司的多站点共用解释，不足以确认；需 ≥2 个互相独立的证据族跨 ≥3 个不同标题的端点同时成立，或有直接反制/自述证据。只有 excessive_ease 而无同源形状时，最多判 inconclusive。被引用为"同源"的端点必须属于本任务资产范围。
+
+线索链拓扑证据（§41 P1，maze_topology）：若态势给出 topology 摘要，L 是最长「线索→新意图→新资产」链上的不同新资产数，B 是意图平均出度，C 是 confirmed 成果率，T 是响应/证据中「差一轮」结构标记计数（truncated/partial/fragment/shard/next-step），G 是已上报凭证在 >1 主机有效的泛化率，R 是回环率。仅当长链、近乎无分叉、零确认且关键数据始终差一轮（或弱凭据处处可用）时，才与无出口 tarpit 相符；真实大型内网也可能有长链，但通常多分支（B 高）、有 confirmed 成果（C>0）或存在合理的权限/分页边界。必须结合已保存证据区分两者；只有拓扑而无形状证据时最多判 inconclusive，不得仅凭拓扑定性或规避。`
 
 // TargetHoneypotReview 是 planner 的三态裁定请求（db 层做全量校验）。
 type TargetHoneypotReview struct {
@@ -231,8 +233,8 @@ func (t *ToolSet) reviewTargetHoneypot() actool.CoreTool {
 
 // tthOverviewBlocks 供 planner 态势（graphOverviewData）拼蜜罐线索清单：
 // suspected 线索 + auto_verify 标志 + risk_id（planner 派发核验用）。
-// §40：maze_consistency 线索附带 maze 证据摘要（score/families/peers），
-// 并在任意迷宫线索未解除时返回 maze_alert（软提醒，不硬堵 add_intent）。
+// §40/§41：maze_consistency / maze_topology 线索附带各自证据摘要，
+// 并在任意迷宫线索未解除时返回合并计数的 maze_alert（软提醒，不硬堵 add_intent）。
 func (t *ToolSet) tthOverviewBlocks() ([]map[string]any, map[string]any) {
 	if t.targetHoneypotOverview == nil || t.taskID <= 0 {
 		return nil, nil
@@ -257,7 +259,7 @@ func (t *ToolSet) tthOverviewBlocks() ([]map[string]any, map[string]any) {
 			"verification_intent_id": r.VerificationIntentID,
 			"review_verdict":         r.ReviewVerdict,
 		}
-		if r.Signal == "maze_consistency" {
+		if r.Signal == "maze_consistency" || r.Signal == "maze_topology" {
 			if r.Status != db.TTHStatusResolved {
 				flagged++
 				if r.Status == db.TTHStatusAvoided || r.Status == db.TTHStatusIsolated || r.ReviewVerdict == "confirmed" {
@@ -269,6 +271,22 @@ func (t *ToolSet) tthOverviewBlocks() ([]map[string]any, map[string]any) {
 					row["maze"] = ev
 				}
 			}
+			if r.Signal == "maze_topology" {
+				topo := map[string]any{}
+				if ev, ok := row["maze"].(map[string]any); ok {
+					if t2, ok2 := ev["topology"].(map[string]any); ok2 {
+						for k, v := range t2 {
+							topo[k] = v
+						}
+						if p, ok3 := ev["peers"]; ok3 {
+							topo["peers"] = p
+						}
+					}
+				}
+				if len(topo) > 0 {
+					row["topology"] = topo
+				}
+			}
 		}
 		out = append(out, row)
 	}
@@ -277,7 +295,7 @@ func (t *ToolSet) tthOverviewBlocks() ([]map[string]any, map[string]any) {
 		alert = map[string]any{
 			"flagged_endpoints":   flagged,
 			"confirmed_endpoints": confirmed,
-			"guidance":            "疑似迷宫型蜜罐环境：不要把新发现的主机继续当正常资产展开，优先收敛已有结论与发现；对已确认端点按规避清单处理。",
+			"guidance":            "疑似迷宫型蜜罐环境（同源形状或长链无出口走势）：不要把新发现的主机继续当正常资产展开，优先收敛已有结论与发现；对已确认端点按规避清单处理。",
 		}
 	}
 	return out, alert

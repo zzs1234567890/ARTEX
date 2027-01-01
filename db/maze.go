@@ -129,7 +129,8 @@ func deriveMazeEndpoint(rawURL, domain, ip string, assetPort int) (scheme, host 
 }
 
 // AssetMazeEvidence returns the compact maze evidence summary for the planner
-// overview (assets.extra.honeypot_maze: score/families/peers). nil when absent.
+// overview (assets.extra.honeypot_maze: score/families/peers plus §41 P1
+// topology{L,B,C,T,G,R,chain_nodes,digest}). nil when absent.
 func (d *DB) AssetMazeEvidence(assetID int64) map[string]any {
 	if assetID <= 0 {
 		return nil
@@ -141,17 +142,30 @@ func (d *DB) AssetMazeEvidence(assetID int64) map[string]any {
 		return nil
 	}
 	var m struct {
-		Score      float64  `json:"score"`
-		Confidence string   `json:"confidence"`
-		Families   []string `json:"families"`
-		Peers      int      `json:"peers"`
+		Score      float64         `json:"score"`
+		Confidence string          `json:"confidence"`
+		Families   []string        `json:"families"`
+		Peers      int             `json:"peers"`
+		Topology   json.RawMessage `json:"topology"`
 	}
-	if json.Unmarshal(raw, &m) != nil || len(m.Families) == 0 {
+	if json.Unmarshal(raw, &m) != nil {
 		return nil
 	}
-	return map[string]any{
-		"score":    m.Score,
-		"families": m.Families,
-		"peers":    m.Peers,
+	var topology map[string]any
+	if len(m.Topology) > 0 && string(m.Topology) != "null" {
+		_ = json.Unmarshal(m.Topology, &topology)
 	}
+	if len(m.Families) == 0 && len(topology) == 0 {
+		return nil
+	}
+	out := make(map[string]any, 4)
+	if len(m.Families) > 0 {
+		out["score"] = m.Score
+		out["families"] = m.Families
+		out["peers"] = m.Peers
+	}
+	if len(topology) > 0 {
+		out["topology"] = topology
+	}
+	return out
 }
