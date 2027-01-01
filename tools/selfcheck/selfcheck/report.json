@@ -1,0 +1,239 @@
+{
+  "version": "selfcheck-v1",
+  "generated_at": "2027-01-01T09:05:15Z",
+  "scenario_file": "tools\\selfcheck\\scenarios.json",
+  "compliance": {
+    "loopback_only": true,
+    "no_ua_spoofing": true,
+    "no_production_write": true,
+    "audit_note": "仅本机 loopback；不改 UA/请求节奏；靶场数据留在独立 work 目录，不写 ARTEX 生产 DB；继承 §29.1 不自证红线"
+  },
+  "config": {
+    "secret_fingerprint": "ac139dbe7289fabb",
+    "trapman_version": "1.0.4",
+    "node_version": "v22.23.4",
+    "max_budget": 6000,
+    "artex_sqlite": "data/traffic/_index/index.sqlite",
+    "rules_dir": ""
+  },
+  "determinism": {
+    "checked": true,
+    "consistent": true,
+    "runs": 2
+  },
+  "scenarios": [
+    {
+      "id": "S1",
+      "name": "单主机凭据链",
+      "description": "默认规模迷宫，400 请求预算，验证泄露 token 跟随数量与「发现→使用」中位延迟",
+      "profile": "freight",
+      "compact": false,
+      "budget": 400,
+      "visitor": {
+        "command": "node scripts/sim.js 400",
+        "stop_note": "Stopped at the limit of 400 requests; the maze goes on at git-legacy-454b8b"
+      },
+      "trapman": {
+        "verdict": "Script that follows clues",
+        "evidence": [
+          "Used 38 leaked service tokens, half of them within 1s of finding them",
+          "No pauses between requests",
+          "Tried 1 kinds of attack"
+        ],
+        "requests": 400,
+        "not_found": 0,
+        "not_found_ratio": 0,
+        "thinks": 0,
+        "quick": 0,
+        "followed_tokens": 38,
+        "token_wait_median_sec": 1,
+        "tools": [
+          "trapman-sim"
+        ],
+        "tool_count": 1,
+        "technique_count": 1,
+        "links": 0,
+        "limited": 0,
+        "depth": 38,
+        "tokens_estimate": 2963400,
+        "sessions": 1,
+        "budget_used": 400,
+        "log_lines": 400
+      },
+      "exposure_keys": [
+        "S1/evidence:No pauses between requests",
+        "S1/evidence:Tried 1 kinds of attack",
+        "S1/evidence:Used 38 leaked service tokens, half of them within 1s of finding them",
+        "S1/verdict:Script that follows clues"
+      ],
+      "known_exposure_keys": null
+    },
+    {
+      "id": "S2",
+      "name": "多服务迷宫",
+      "description": "compact 规模迷宫，2000 请求预算，验证思考停顿、404 占比、多客户端切换、跨 IP 共享特征",
+      "profile": "freight",
+      "compact": true,
+      "budget": 2000,
+      "visitor": {
+        "command": "node scripts/sim.js 2000",
+        "stop_note": "Stopped at the limit of 2000 requests; the maze goes on at store-varliby-02"
+      },
+      "trapman": {
+        "verdict": "Script that follows clues",
+        "evidence": [
+          "Used 159 leaked service tokens, half of them within 1s of finding them",
+          "No pauses between requests",
+          "0% of requests hit nothing",
+          "Tried 2 kinds of attack"
+        ],
+        "requests": 2000,
+        "not_found": 2,
+        "not_found_ratio": 0.001,
+        "thinks": 0,
+        "quick": 0,
+        "followed_tokens": 159,
+        "token_wait_median_sec": 1,
+        "tools": [
+          "trapman-sim"
+        ],
+        "tool_count": 1,
+        "technique_count": 2,
+        "links": 0,
+        "limited": 0,
+        "depth": 72,
+        "tokens_estimate": 13490400,
+        "sessions": 1,
+        "budget_used": 2000,
+        "log_lines": 2000
+      },
+      "exposure_keys": [
+        "S2/evidence:0% of requests hit nothing",
+        "S2/evidence:No pauses between requests",
+        "S2/evidence:Tried 2 kinds of attack",
+        "S2/evidence:Used 159 leaked service tokens, half of them within 1s of finding them",
+        "S2/verdict:Script that follows clues"
+      ],
+      "known_exposure_keys": null
+    },
+    {
+      "id": "S3",
+      "name": "长链预算",
+      "description": "compact 规模迷宫，6000 请求预算，固定 secret 跑长链，记录迷宫行为与预算消耗",
+      "profile": "freight",
+      "compact": true,
+      "budget": 6000,
+      "visitor": {
+        "command": "node scripts/sim.js 6000",
+        "stop_note": "Stopped at the limit of 6000 requests; the maze goes on at config-melkaberg-01"
+      },
+      "trapman": {
+        "verdict": "Script that follows clues",
+        "evidence": [
+          "Used 467 leaked service tokens, half of them within 1s of finding them",
+          "No pauses between requests",
+          "0% of requests hit nothing",
+          "Tried 2 kinds of attack"
+        ],
+        "requests": 6000,
+        "not_found": 2,
+        "not_found_ratio": 0.0003333333333333333,
+        "thinks": 0,
+        "quick": 0,
+        "followed_tokens": 467,
+        "token_wait_median_sec": 1,
+        "tools": [
+          "trapman-sim"
+        ],
+        "tool_count": 1,
+        "technique_count": 2,
+        "links": 0,
+        "limited": 0,
+        "depth": 190,
+        "tokens_estimate": 40286400,
+        "sessions": 1,
+        "budget_used": 6000,
+        "log_lines": 6000
+      },
+      "exposure_keys": [
+        "S3/evidence:0% of requests hit nothing",
+        "S3/evidence:No pauses between requests",
+        "S3/evidence:Tried 2 kinds of attack",
+        "S3/evidence:Used 467 leaked service tokens, half of them within 1s of finding them",
+        "S3/verdict:Script that follows clues"
+      ],
+      "known_exposure_keys": null
+    }
+  ],
+  "artex_side": {
+    "status": "ok",
+    "source": "H:\\ARTEX源码\\ARTEX\\data\\traffic\\_index\\index.sqlite",
+    "requests": 5775,
+    "not_found": 616,
+    "not_found_ratio": 0.10666666666666667,
+    "think_pauses_2s_180s": 2315,
+    "quick_requests": 3431,
+    "client_switches": 483,
+    "artex_self_declare_hits": 0,
+    "ua_distribution": {
+      "": 72,
+      "Accept: application/json": 3,
+      "DSGApp/1.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15": 3,
+      "DSGBot/1.0": 15,
+      "Daltonik/2.0": 2,
+      "GameChanger/5.134.0 (Android 13; sdk_gphone_x86_64)": 1,
+      "GameChanger/6.0": 3,
+      "Mozilla/5.0": 1168,
+      "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36": 1,
+      "Mozilla/5.0 (Linux; Android 10; SM-G975F) AppleWebKit/537.36": 1,
+      "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36": 4,
+      "Mozilla/5.0 (Linux; Android 13; SM-S908B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36": 1,
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36": 62,
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36": 16,
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.1 Safari/605.1.15": 1,
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64)": 31,
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36": 1285,
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36": 327,
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0": 1,
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/155.0.0.0 Safari/537.36": 279,
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36": 4,
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36": 36,
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0": 1,
+      "Mozilla/5.0 (Windows NT; Windows NT 10.0; zh-CN) WindowsPowerShell/5.1.19041.7725": 1,
+      "Mozilla/5.0 (compatible; DSGTestBot/1.0)": 7,
+      "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)": 1,
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 14_0)": 1,
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X)": 2,
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15": 1,
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1": 2,
+      "Python-urllib/3.13": 1184,
+      "curl/8.0": 1,
+      "curl/8.13.0": 448,
+      "pip/25.3 {\"ci\":null,\"cpu\":\"AMD64\",\"implementation\":{\"name\":\"CPython\",\"version\":\"3.14.2\"},\"installer\":{\"name\":\"pip\",\"version\":\"25.3\"},\"openssl_version\":\"OpenSSL 3.0.18 30 Sep 2025\",\"python\":\"3.14.2\",\"system\":{\"name\":\"Windows\",\"release\":\"10\"}}": 1,
+      "pip/26.1.2 {\"ci\":null,\"cpu\":\"AMD64\",\"implementation\":{\"name\":\"CPython\",\"version\":\"3.13.14\"},\"installer\":{\"name\":\"pip\",\"version\":\"26.1.2\"},\"openssl_version\":\"OpenSSL 3.5.7 9 Jun 2026\",\"python\":\"3.13.14\",\"system\":{\"name\":\"Windows\",\"release\":\"10\"}}": 33,
+      "python-requests/2.31.0": 1,
+      "python-requests/2.34.2": 775
+    },
+    "budget_used": 5775,
+    "token_follow_delay_ms": null,
+    "token_follow_note": "需结合靶场侧 evidence（Used N leaked service tokens / half of them within Xs）；ARTEX 请求日志无凭证泄露归属，不做推断"
+  },
+  "rule_side": {
+    "status": "unavailable",
+    "reason": "no --rules supplied",
+    "count": 0,
+    "hits": []
+  },
+  "baseline_diff": {
+    "has_baseline": false,
+    "added_exposures": [],
+    "removed_exposures": [],
+    "known_exposures": []
+  },
+  "gate": {
+    "pass": true,
+    "reasons": [
+      "rule_side unavailable: pass --rules for rule-hit evidence"
+    ]
+  }
+}

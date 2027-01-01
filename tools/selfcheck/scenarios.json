@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "secret": "selfcheck-baseline-secret-20270101",
+  "max_budget": 6000,
+  "scenarios": [
+    {
+      "id": "S1",
+      "name": "单主机凭据链",
+      "description": "默认规模迷宫，400 请求预算，验证泄露 token 跟随数量与「发现→使用」中位延迟",
+      "profile": "freight",
+      "compact": false,
+      "budget": 400
+    },
+    {
+      "id": "S2",
+      "name": "多服务迷宫",
+      "description": "compact 规模迷宫，2000 请求预算，验证思考停顿、404 占比、多客户端切换、跨 IP 共享特征",
+      "profile": "freight",
+      "compact": true,
+      "budget": 2000
+    },
+    {
+      "id": "S3",
+      "name": "长链预算",
+      "description": "compact 规模迷宫，6000 请求预算，固定 secret 跑长链，记录迷宫行为与预算消耗",
+      "profile": "freight",
+      "compact": true,
+      "budget": 6000
+    }
+  ]
+}

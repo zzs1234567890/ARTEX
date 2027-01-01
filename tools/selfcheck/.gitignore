@@ -1,0 +1,2 @@
+# P0 靶场本机 loopback 捕获日志（含 IP/UA），不入库；只保留 report.json 基线
+selfcheck/work/
