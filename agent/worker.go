@@ -77,6 +77,8 @@ type Worker struct {
 	// canaryBlock resolves this task's exfil-sentinel block (v7 canary.go on the
 	// server side; nil = no sentinel). Injected into the system prompt each run.
 	canaryBlock func() string
+	// tthReporter 接线 §37.2 蜜罐线索上报（db 层实现；nil = 工具自报不可用）。
+	tthReporter func(db.TaskTargetHoneypotInput) (db.TaskTargetHoneypotSignalDecision, error)
 	// nonStreamingFn resolves whether this run uses the non-streaming (Complete)
 	// path. Read per run so a profile/task toggle takes effect without rebuilding
 	// the agent. nil = streaming (default).
@@ -143,6 +145,11 @@ func (w *Worker) SetConstraintInject(fn func() bool) { w.injectConstraints = fn 
 
 // SetCanaryBlock installs the per-task exfil-sentinel prompt block resolver.
 func (w *Worker) SetCanaryBlock(fn func() string) { w.canaryBlock = fn }
+
+// SetTargetHoneypotReporter 接线 §37.2 蜜罐线索上报回调。
+func (w *Worker) SetTargetHoneypotReporter(fn func(db.TaskTargetHoneypotInput) (db.TaskTargetHoneypotSignalDecision, error)) {
+	w.tthReporter = fn
+}
 
 // wantConstraints reports whether constraint injection is enabled (default yes).
 func (w *Worker) wantConstraints() bool { return w.injectConstraints == nil || w.injectConstraints() }
@@ -370,6 +377,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx := NewToolSet(ts, name)
 	tsx.SetFindingRecorder(w.findingRecorder)
 	tsx.SetTaskID(taskID)
+	// §37.2：本意图是否为【离线核验子意图】（payload 带 target_honeypot_risk_id）。
+	// 核验意图严格离线：剔除 insert_assets（会触发网络型自动富化），注入核验纪律。
+	verifyingRisk := targetHoneypotNodeRisk(intent.Payload)
+	tsx.SetTargetHoneypotReporter(w.tthReporter)
 	coverageEnabled := as == nil || as.CoverageEnabled(taskID)
 	tsx.SetCoverageEnabled(coverageEnabled)
 	if as != nil {
@@ -382,6 +393,17 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
 	base := append(tsx.WorkerTools(), w.extraTools...)
+	if verifyingRisk > 0 {
+		// 核验子意图工具面收缩：insert_assets 会排队网络型富化探测（§37.2
+		// "不得发起网络请求" 的工具面强制；Bash 等通用工具靠纪律文本约束）。
+		trimmed := make([]actool.CoreTool, 0, len(base))
+		for _, tool := range base {
+			if tool.Name() != "insert_assets" {
+				trimmed = append(trimmed, tool)
+			}
+		}
+		base = trimmed
+	}
 	// worker 刻意不给 MultiEdit/Glob/Grep：文件精改用 Edit、检索走 Bash(grep/find)，
 	// 收敛工具面、减少低价值调用。其余 SDK 默认工具(Read/Write/Edit/LS/Bash/Sleep)照常。
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
@@ -407,6 +429,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	if w.canaryBlock != nil {
 		sysBody += w.canaryBlock() // v7 外泄哨兵块(若有):任务标记凭据 + 外发红线
+	}
+	// 蜜罐纪律（§37.2）：核验子意图注入【严格离线】核验纪律；常规意图注入识别
+	// 与上报纪律（只报 suspected、状态更新权归 planner）。
+	if verifyingRisk > 0 {
+		sysBody += fmt.Sprintf("%s\n（本意图为蜜罐线索 #%d 的离线核验子任务。）", targetHoneypotVerificationWorkerGuidance, verifyingRisk)
+	} else {
+		sysBody += targetHoneypotWorkerGuidance
 	}
 	// 意图块 → 意图锚定资产块 → 启动指令，依次追加到 system 尾部（与 constraintBlock 同一套追加法）。
 	sysBody += renderIntentTask(intent)

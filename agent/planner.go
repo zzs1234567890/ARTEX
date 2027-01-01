@@ -30,6 +30,11 @@ type Planner struct {
 	maxTurns          int                                    // max agent turns per run (0 = unlimited)
 	killWork          func(intentID int64) error             // engine callback to terminate a running work (nil = off)
 	steerWork         func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
+	// §37.2 蜜罐线索闭环（server 接线 db 层；nil = 相关工具自报不可用）。
+	tthReporter func(db.TaskTargetHoneypotInput) (db.TaskTargetHoneypotSignalDecision, error)
+	tthReview   func(taskID, riskID, verificationIntentID int64, verdict string) (*db.TaskTargetHoneypot, error)
+	tthDispatch func(riskID, intentID int64) error
+	tthOverview func(taskID int64) ([]*db.TaskTargetHoneypot, error)
 	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
 	proxyCACert       string                                 // recording proxy's CA cert path (HTTPS verify)
 	webSearch         WebSearchOpts                          // web_search tool backend selection (off by default)
@@ -123,6 +128,16 @@ func (p *Planner) SetKillWork(fn func(intentID int64) error) { p.killWork = fn }
 // SetSteerWork wires the engine's per-work steering callback so the planner's
 // steer_work tool can inject a mid-run course-correction into a running worker.
 func (p *Planner) SetSteerWork(fn func(intentID int64, msg string) error) { p.steerWork = fn }
+
+// SetTargetHoneypotCallbacks 接线 §37.2 蜜罐线索闭环四回调（server 侧传 db 实现）。
+func (p *Planner) SetTargetHoneypotCallbacks(
+	reporter func(db.TaskTargetHoneypotInput) (db.TaskTargetHoneypotSignalDecision, error),
+	review func(taskID, riskID, verificationIntentID int64, verdict string) (*db.TaskTargetHoneypot, error),
+	dispatch func(riskID, intentID int64) error,
+	overview func(taskID int64) ([]*db.TaskTargetHoneypot, error),
+) {
+	p.tthReporter, p.tthReview, p.tthDispatch, p.tthOverview = reporter, review, dispatch, overview
+}
 
 // renderPlannerTodos formats the persistent planning todo for injection into the
 // wake-up prompt (empty when there are no todos yet — first wake-up).
@@ -341,7 +356,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + plannerDiscipline + artifactSpec(workDir)
+	return body + plannerDiscipline + targetHoneypotPlannerGuidance + artifactSpec(workDir)
 }
 
 // plannerDiscipline is a CODE-OWNED segment appended after the planner's editable
@@ -390,6 +405,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.SetCoverageEnabled(as == nil || as.CoverageEnabled(taskID))
 	tsx.killWork = p.killWork   // enable kill_work tool (nil = unavailable)
 	tsx.steerWork = p.steerWork // enable steer_work tool (nil = unavailable)
+	tsx.SetTargetHoneypotReporter(p.tthReporter)
+	tsx.SetTargetHoneypotReviewReporter(p.tthReview)
+	tsx.SetTargetHoneypotDispatch(p.tthDispatch)
+	tsx.SetTargetHoneypotOverview(p.tthOverview)
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}

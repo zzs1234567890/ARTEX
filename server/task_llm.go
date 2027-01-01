@@ -572,6 +572,10 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	wk.SetConstraintInject(s.constraintInjectWorker) // 操作约束注入 worker(可配置,默认开)
 	wk.SetCanaryBlock(func() string { return s.canaryBlockFor(t.ID) }) // v7 外泄哨兵块
+	// §37.2 蜜罐线索闭环：worker 上报线索 → db（RecordTaskTargetHoneypotSignal）。
+	wk.SetTargetHoneypotReporter(func(in db.TaskTargetHoneypotInput) (db.TaskTargetHoneypotSignalDecision, error) {
+		return s.m.pg.RecordTaskTargetHoneypotSignal(in)
+	})
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
 	pl.SetFindingRecorder(s.evidenceStore())
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
@@ -580,6 +584,23 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
 	pl.SetKillWork(s.engine.KillWork)
 	pl.SetSteerWork(s.engine.SteerWork)
+	// §37.2 蜜罐线索闭环四回调：planner 交接/派发/裁决/态势（db 层实现）。
+	pl.SetTargetHoneypotCallbacks(
+		func(in db.TaskTargetHoneypotInput) (db.TaskTargetHoneypotSignalDecision, error) {
+			return s.m.pg.RecordTaskTargetHoneypotSignal(in)
+		},
+		func(taskID, riskID, verificationIntentID int64, verdict string) (*db.TaskTargetHoneypot, error) {
+			return s.m.pg.ReviewTaskTargetHoneypot(taskID, riskID, verificationIntentID, verdict)
+		},
+		func(riskID, intentID int64) error {
+			taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
+			_, err := s.m.pg.DispatchTaskTargetHoneypotVerification(taskIDInt, riskID, intentID)
+			return err
+		},
+		func(taskID int64) ([]*db.TaskTargetHoneypot, error) {
+			return s.m.pg.ListTaskTargetHoneypots(taskID)
+		},
+	)
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	pl.SetWebSearch(s.webSearchFor("planner"))
 	pl.SetConstraintInject(s.constraintInjectPlanner) // 操作约束注入 planner(可配置,默认开)

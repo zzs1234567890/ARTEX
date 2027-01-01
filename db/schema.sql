@@ -1438,3 +1438,14 @@ CREATE INDEX IF NOT EXISTS idx_tth_status ON task_target_honeypots(task_id, stat
 DROP TRIGGER IF EXISTS trg_tth_upd ON task_target_honeypots;
 CREATE TRIGGER trg_tth_upd BEFORE UPDATE ON task_target_honeypots
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- §37.2（反蜜罐 v10）：离线核验子意图闭环。
+-- verification_intent_id：planner 为该线索派发的【唯一一次】离线核验子意图
+--   （exploration_nodes.id，payload 带 target_honeypot_risk_id、anchors 只含线索资产）。
+--   非空即"已派发"——inconclusive/失败也不允许重复派发。
+-- reviewed_at/review_verdict：planner 调 review_target_honeypot 的三态裁决留痕。
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS verification_intent_id BIGINT REFERENCES exploration_nodes(id) ON DELETE SET NULL;
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS verification_at TIMESTAMPTZ;
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS review_verdict TEXT
+    CHECK (review_verdict IS NULL OR review_verdict IN ('confirmed','false_positive','inconclusive'));

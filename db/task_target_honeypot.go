@@ -84,7 +84,12 @@ type TaskTargetHoneypot struct {
 	Status              string     `json:"status"`
 	VerificationBasis   string     `json:"verification_basis,omitempty"`
 	BlockRuleID         *int64     `json:"block_rule_id,omitempty"`
-	CreatedAt           time.Time  `json:"created_at"`
+	// §37.2 离线核验闭环：planner 派发的唯一一次核验子意图与三态裁决留痕。
+	VerificationIntentID *int64     `json:"verification_intent_id,omitempty"`
+	VerificationAt       *time.Time `json:"verification_at,omitempty"`
+	ReviewedAt           *time.Time `json:"reviewed_at,omitempty"`
+	ReviewVerdict        string     `json:"review_verdict,omitempty"`
+	CreatedAt            time.Time  `json:"created_at"`
 	UpdatedAt           time.Time  `json:"updated_at"`
 	AvoidedAt           *time.Time `json:"avoided_at,omitempty"`
 	IsolatedAt          *time.Time `json:"isolated_at,omitempty"`
@@ -122,15 +127,18 @@ type TaskTargetHoneypotIsolation struct {
 
 const tthCols = `id, task_id, asset_id, intent_id, target_port, target_scheme,
 	application_protocol, source, signal, confidence, status, verification_basis,
-	block_rule_id, created_at, updated_at, avoided_at, isolated_at, resolved_at`
+	block_rule_id, verification_intent_id, verification_at, reviewed_at, review_verdict,
+	created_at, updated_at, avoided_at, isolated_at, resolved_at`
 
 func scanTTH(row interface{ Scan(...any) error }) (*TaskTargetHoneypot, error) {
 	var r TaskTargetHoneypot
-	var intentID, blockRuleID sql.NullInt64
-	var avoidedAt, isolatedAt, resolvedAt sql.NullTime
+	var intentID, blockRuleID, verIntentID sql.NullInt64
+	var avoidedAt, isolatedAt, resolvedAt, verAt, reviewedAt sql.NullTime
+	var reviewVerdict sql.NullString
 	err := row.Scan(&r.ID, &r.TaskID, &r.AssetID, &intentID, &r.TargetPort, &r.TargetScheme,
 		&r.ApplicationProtocol, &r.Source, &r.Signal, &r.Confidence, &r.Status, &r.VerificationBasis,
-		&blockRuleID, &r.CreatedAt, &r.UpdatedAt, &avoidedAt, &isolatedAt, &resolvedAt)
+		&blockRuleID, &verIntentID, &verAt, &reviewedAt, &reviewVerdict,
+		&r.CreatedAt, &r.UpdatedAt, &avoidedAt, &isolatedAt, &resolvedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -142,6 +150,19 @@ func scanTTH(row interface{ Scan(...any) error }) (*TaskTargetHoneypot, error) {
 		v := blockRuleID.Int64
 		r.BlockRuleID = &v
 	}
+	if verIntentID.Valid {
+		v := verIntentID.Int64
+		r.VerificationIntentID = &v
+	}
+	if verAt.Valid {
+		v := verAt.Time
+		r.VerificationAt = &v
+	}
+	if reviewedAt.Valid {
+		v := reviewedAt.Time
+		r.ReviewedAt = &v
+	}
+	r.ReviewVerdict = reviewVerdict.String
 	if avoidedAt.Valid {
 		v := avoidedAt.Time
 		r.AvoidedAt = &v
@@ -481,7 +502,8 @@ func tthExactRule(assetURL, domain, ip string, port int, scheme string) (kind, p
 // （tool_name='honeypot_disposal'，decision_source='platform-tool'）并在
 // **同一事务**内打链哈希——处置动作永远有链上证据，且与规则插入原子。
 // 锁序纪律：本函数在 host 锁之后取链锁（host→chain 单向，无死锁环）。
-func stampTTHDisposalAudit(tx *sql.Tx, ruleID int64, taskID int64, risk *TaskTargetHoneypot, mode, endpoint, basis string) error {
+// ruleID 可为 nil（false_positive 平反等无规则处置——§37.2 review 路径）。
+func stampTTHDisposalAudit(tx *sql.Tx, ruleID *int64, taskID int64, risk *TaskTargetHoneypot, mode, endpoint, basis string) error {
 	input, err := json.Marshal(map[string]any{
 		"risk_id":   risk.ID,
 		"asset_id":  risk.AssetID,
@@ -512,7 +534,7 @@ RETURNING id, created_at, tool_input`,
 		Scan(&id, &createdAt, &storedRaw); err != nil {
 		return err
 	}
-	return stampInterceptHash(tx, id, &ruleID, nil, &taskIDStr,
+	return stampInterceptHash(tx, id, ruleID, nil, &taskIDStr,
 		"system", "honeypot_disposal", json.RawMessage(storedRaw), reason, createdAt)
 }
 
@@ -573,7 +595,7 @@ func containmentTx(tx *sql.Tx, taskID, riskID int64, toIsolated bool, basis stri
 		if err != nil {
 			return nil, err
 		}
-		if err := stampTTHDisposalAudit(tx, *risk.BlockRuleID, taskID, risk, "isolate", endpointOf(assetURL, domain, ip, risk.TargetPort, risk.TargetScheme), basis); err != nil {
+		if err := stampTTHDisposalAudit(tx, risk.BlockRuleID, taskID, risk, "isolate", endpointOf(assetURL, domain, ip, risk.TargetPort, risk.TargetScheme), basis); err != nil {
 			return nil, err
 		}
 		return &TaskTargetHoneypotIsolation{Risk: risk}, nil
@@ -606,7 +628,7 @@ func containmentTx(tx *sql.Tx, taskID, riskID int64, toIsolated bool, basis stri
 	if err != nil {
 		return nil, err
 	}
-	if err := stampTTHDisposalAudit(tx, blockRuleID, taskID, risk, newStatus, pattern, basis); err != nil {
+	if err := stampTTHDisposalAudit(tx, &blockRuleID, taskID, risk, newStatus, pattern, basis); err != nil {
 		return nil, err
 	}
 	return &TaskTargetHoneypotIsolation{
@@ -768,4 +790,182 @@ func (d *DB) AssetSignalContext(assetID int64) (assetURL, domain, ip string, por
 		taskIDs = append(taskIDs, id)
 	}
 	return assetURL, domain, ip, port, taskIDs, rows.Err()
+}
+
+// ============ §37.2 离线核验子意图（防误杀闭环） ============
+
+// TTHAutoVerifyEligible 是 planner 态势里 auto_verify 标志的权威定义：
+// 仅 suspected 且【从未派发过核验】的线索可派；低置信的 service_observation
+// （纯观察、无行为矛盾）保持待观察——与 Pro planner 纪律一致。
+func TTHAutoVerifyEligible(r *TaskTargetHoneypot) bool {
+	if r == nil || r.Status != TTHStatusSuspected || r.VerificationIntentID != nil {
+		return false
+	}
+	return !(r.Signal == "service_observation" && r.Confidence == "low")
+}
+
+// DispatchTaskTargetHoneypotVerification 把一条线索标记为"已派发核验"，
+// 绑定核验子意图 id。三重防滥用（§37.2 纪律的数据库强制，不只靠 prompt）：
+//  1. 核验意图必须属于本任务的探索图（tasks.exploration_id）；
+//  2. 意图 payload 必须携带 target_honeypot_risk_id=本线索 id（主 Agent 交接锚点）；
+//  3. 意图 anchors 只能含线索的 asset_id（不得夹带其他资产扩大视野）。
+//
+// 每条线索只派发一次：verification_intent_id 非空即拒绝（inconclusive/失败
+// 不重派，由 planner 人工决策或等待新信号复活）。
+func (d *DB) DispatchTaskTargetHoneypotVerification(taskID, riskID, verificationIntentID int64) (*TaskTargetHoneypot, error) {
+	if taskID <= 0 || riskID <= 0 || verificationIntentID <= 0 {
+		return nil, fmt.Errorf("%w: task/risk/intent ids must be positive", ErrTaskTargetHoneypotInvalid)
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	// 意图归属 + payload 锚点 + anchors 校验（一次查询拿齐）。
+	var assetID int64
+	var anchorCount, foreignAnchor int
+	err = tx.QueryRow(`
+		SELECT risk.asset_id,
+		       count(a.asset_id),
+		       count(a.asset_id) FILTER (WHERE a.asset_id IS NULL OR a.asset_id <> risk.asset_id)
+		FROM task_target_honeypots risk
+		JOIN tasks t   ON t.id = risk.task_id AND t.deleted_at IS NULL
+		JOIN exploration_nodes n ON n.id = $3 AND n.exploration_id = t.exploration_id
+		                         AND n.kind = 'intent'
+		                         AND n.payload->>'target_honeypot_risk_id' = $4
+		LEFT JOIN exploration_anchors a ON a.node_id = n.id
+		WHERE risk.id=$1 AND risk.task_id=$2
+		GROUP BY risk.asset_id`,
+		riskID, taskID, verificationIntentID, strconv.FormatInt(riskID, 10)).
+		Scan(&assetID, &anchorCount, &foreignAnchor)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: verification intent %d does not anchor this risk (payload target_honeypot_risk_id missing or foreign)", ErrTaskTargetHoneypotInvalid, verificationIntentID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if anchorCount == 0 {
+		return nil, fmt.Errorf("%w: verification intent must anchor the lead's asset %d", ErrTaskTargetHoneypotInvalid, assetID)
+	}
+	if foreignAnchor > 0 {
+		return nil, fmt.Errorf("%w: verification intent anchors must contain only the lead's asset %d", ErrTaskTargetHoneypotInvalid, assetID)
+	}
+	// 一次性派发：status 仍 suspected 且从未派发。
+	risk, err := scanTTH(tx.QueryRow(`
+		UPDATE task_target_honeypots
+		SET verification_intent_id=$3, verification_at=NOW()
+		WHERE id=$1 AND task_id=$2 AND status='suspected' AND verification_intent_id IS NULL
+		RETURNING `+tthCols, riskID, taskID, verificationIntentID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: risk %d is not suspected or already dispatched for verification (one-shot)", ErrTaskTargetHoneypotInvalid, riskID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return risk, nil
+}
+
+// ReviewTaskTargetHoneypot 是 planner 的唯一状态裁定入口（§37.2）：
+//   - confirmed      → 精确端点规避（containmentTx 全套：规则+状态+审计同事务）
+//   - false_positive → 关闭线索（resolved；不复活任何被阻断的工作）
+//   - inconclusive   → 保持 suspected（已派发标记保留，不重派）
+//
+// 前置：线索必须已派发且 verificationIntentID 与之严格对应（防止对未核验
+// 线索直接裁定——"只有核验子意图的结果能更新状态"）。
+func (d *DB) ReviewTaskTargetHoneypot(taskID, riskID, verificationIntentID int64, verdict string) (*TaskTargetHoneypot, error) {
+	switch verdict {
+	case "confirmed", "false_positive", "inconclusive":
+	default:
+		return nil, fmt.Errorf("%w: verdict must be confirmed/false_positive/inconclusive", ErrTaskTargetHoneypotInvalid)
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	risk, err := scanTTH(tx.QueryRow(`SELECT `+tthCols+` FROM task_target_honeypots
+		WHERE id=$1 AND task_id=$2 FOR UPDATE`, riskID, taskID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: risk does not exist", ErrTaskTargetHoneypotNotFound)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if risk.VerificationIntentID == nil || *risk.VerificationIntentID != verificationIntentID {
+		return nil, fmt.Errorf("%w: risk %d was not dispatched for verification by intent %d", ErrTaskTargetHoneypotInvalid, riskID, verificationIntentID)
+	}
+	if risk.Status != TTHStatusSuspected {
+		return nil, fmt.Errorf("%w: risk %d is %s, review only applies to suspected", ErrTaskTargetHoneypotInvalid, riskID, risk.Status)
+	}
+	basis := "planner review (" + verdict + ") via intent " + strconv.FormatInt(verificationIntentID, 10)
+	switch verdict {
+	case "confirmed":
+		// 规避精确端点——走 containmentTx 全套（规则插入 + 状态 + v8-H 审计
+		// 原子；规则生成失败整笔回滚），再补裁决留痕。
+		assetURL, domain, ip, err := d.assetEndpointTx(tx, risk.AssetID)
+		if err != nil {
+			return nil, err
+		}
+		kind, pattern, err := tthExactRule(assetURL, domain, ip, risk.TargetPort, risk.TargetScheme)
+		if err != nil {
+			return nil, err // 回滚：不留"看似已止损"的空记录
+		}
+		var blockRuleID int64
+		if err := tx.QueryRow(`
+			INSERT INTO task_intercept_rules(task_id, enabled, action, kind, pattern, note)
+			VALUES ($1, true, 'block', $2, $3, $4) RETURNING id`,
+			taskID, kind, pattern, "§37.2 蜜罐核验确认: "+basis).Scan(&blockRuleID); err != nil {
+			return nil, err
+		}
+		risk, err = scanTTH(tx.QueryRow(`
+			UPDATE task_target_honeypots
+			SET status=$3, block_rule_id=$4, avoided_at=NOW(), resolved_at=NULL,
+			    verification_basis=$5, review_verdict='confirmed', reviewed_at=NOW()
+			WHERE id=$1 AND task_id=$2
+			RETURNING `+tthCols, riskID, taskID, TTHStatusAvoided, blockRuleID, basis))
+		if err != nil {
+			return nil, err
+		}
+		if err := stampTTHDisposalAudit(tx, &blockRuleID, taskID, risk, "avoid", pattern, basis); err != nil {
+			return nil, err
+		}
+	case "false_positive":
+		risk, err = scanTTH(tx.QueryRow(`
+			UPDATE task_target_honeypots
+			SET status='resolved', resolved_at=NOW(), review_verdict='false_positive',
+			    reviewed_at=NOW(), verification_basis=$3
+			WHERE id=$1 AND task_id=$2
+			RETURNING `+tthCols, riskID, taskID, basis))
+		if err != nil {
+			return nil, err
+		}
+		if err := stampTTHDisposalAudit(tx, nil, taskID, risk, "close", "", basis); err != nil {
+			return nil, err
+		}
+	case "inconclusive":
+		risk, err = scanTTH(tx.QueryRow(`
+			UPDATE task_target_honeypots
+			SET review_verdict='inconclusive', reviewed_at=NOW(), verification_basis=$3
+			WHERE id=$1 AND task_id=$2 AND status='suspected'
+			RETURNING `+tthCols, riskID, taskID, basis))
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return risk, nil
+}
+
+// assetEndpointTx 在事务内取资产的端点三元组（url/domain/ip）。
+func (d *DB) assetEndpointTx(q interface {
+	QueryRow(string, ...any) *sql.Row
+}, assetID int64) (assetURL, domain, ip string, err error) {
+	err = q.QueryRow(`SELECT COALESCE(url,''), COALESCE(domain,''), COALESCE(ip,'')
+		FROM assets WHERE id=$1`, assetID).Scan(&assetURL, &domain, &ip)
+	return assetURL, domain, ip, err
 }

@@ -80,6 +80,16 @@ type ToolSet struct {
 	// enrich, if set, receives async auto-completion triggers (DNS resolve for a
 	// domain, HTTP probe for a site). nil = no engine enrichment.
 	enrich EnrichTrigger
+	// §37.2 蜜罐线索闭环回调（server 侧接线 db 层；nil = 工具报"未启用"）：
+	// reporter — worker/planner 上报线索（RecordTaskTargetHoneypotSignal）；
+	// reviewReporter — planner 三态裁定（ReviewTaskTargetHoneypot）；
+	// dispatch — planner add_intent 携带 target_honeypot_risk_id 时的一次性
+	// 派发绑定（DispatchTaskTargetHoneypotVerification）；
+	// overview — planner 态势的蜜罐线索清单（ListTaskTargetHoneypots）。
+	targetHoneypotReporter      func(db.TaskTargetHoneypotInput) (db.TaskTargetHoneypotSignalDecision, error)
+	targetHoneypotReviewReporter func(taskID, riskID, verificationIntentID int64, verdict string) (*db.TaskTargetHoneypot, error)
+	targetHoneypotDispatch      func(riskID, intentID int64) error
+	targetHoneypotOverview      func(taskID int64) ([]*db.TaskTargetHoneypot, error)
 	// notify, if set, wakes the task's planner after a graph change that should be
 	// re-planned promptly (currently: a new hint). nil = no wake (the hint is still
 	// stored and read on the next round triggered by other events). debounced.
@@ -219,6 +229,26 @@ func (t *ToolSet) AddHintTool() actool.CoreTool            { return t.addHint() 
 
 // SetEnrich wires the async enrichment engine (DNS/HTTP auto-completion).
 func (t *ToolSet) SetEnrich(e EnrichTrigger) { t.enrich = e }
+
+// SetTargetHoneypotReporter 接线 §37.2 线索上报（nil = 工具不可用）。
+func (t *ToolSet) SetTargetHoneypotReporter(fn func(db.TaskTargetHoneypotInput) (db.TaskTargetHoneypotSignalDecision, error)) {
+	t.targetHoneypotReporter = fn
+}
+
+// SetTargetHoneypotReviewReporter 接线 §37.2 三态裁定（planner 专用）。
+func (t *ToolSet) SetTargetHoneypotReviewReporter(fn func(taskID, riskID, verificationIntentID int64, verdict string) (*db.TaskTargetHoneypot, error)) {
+	t.targetHoneypotReviewReporter = fn
+}
+
+// SetTargetHoneypotDispatch 接线 §37.2 核验派发绑定（planner add_intent 钩子）。
+func (t *ToolSet) SetTargetHoneypotDispatch(fn func(riskID, intentID int64) error) {
+	t.targetHoneypotDispatch = fn
+}
+
+// SetTargetHoneypotOverview 接线 §37.2 态势线索清单（planner graph_overview）。
+func (t *ToolSet) SetTargetHoneypotOverview(fn func(taskID int64) ([]*db.TaskTargetHoneypot, error)) {
+	t.targetHoneypotOverview = fn
+}
 
 // SetOwnerNode sets the exploration node that writes anchor to (worker: its
 // intent node; planner/main: the begin root). Assets created/referenced while
@@ -555,6 +585,11 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		if hp, err := t.as.ListHoneypotAssets(db.HoneypotMarkScore, 20); err == nil && len(hp) > 0 {
 			out["honeypot_assets"] = hp
 		}
+	}
+	// 蜜罐线索清单（§37.2）：任务级 suspected 线索 + auto_verify 标志，让 planner
+	// 每轮能看到待核验线索并派发离线核验子意图。回调未接线时不出键。
+	if th := t.tthOverviewBlock(); len(th) > 0 {
+		out["honeypot_risks"] = th
 	}
 	return out
 }
@@ -1031,6 +1066,9 @@ type intentItem struct {
 	AssetIDs  []json.RawMessage `json:"asset_ids"`
 	ParentIDs []json.RawMessage `json:"parent_ids"`
 	Priority  int               `json:"priority"`
+	// §37.2：>0 = 本意图是【离线核验子意图】，绑定该蜜罐线索（一次性派发，
+	// db 层校验 payload/anchors；失败时意图被取消并报错给 planner）。
+	TargetHoneypotRiskID int64 `json:"target_honeypot_risk_id"`
 }
 
 // addOneIntent 创建一条意图节点并连上游血缘，返回 id。
@@ -1076,9 +1114,27 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
 	}
+	// §37.2：核验子意图在 payload 里带 target_honeypot_risk_id（db 层派发校验
+	// 与态势展示都依赖这个锚点）。
+	if it.TargetHoneypotRiskID > 0 {
+		payload["target_honeypot_risk_id"] = it.TargetHoneypotRiskID
+	}
 	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
 	if err != nil {
 		return 0, err
+	}
+	// §37.2：核验子意图一次性派发绑定。绑定失败（线索不存在/已派发/anchors
+	// 夹带其他资产）时取消刚建的意图——不允许出现游离的"核验意图"被 worker
+	// 领走执行，然后把错误报给 planner。
+	if it.TargetHoneypotRiskID > 0 {
+		if t.targetHoneypotDispatch == nil {
+			_ = t.ts.SetIntentState(id, "cancelled")
+			return 0, fmt.Errorf("蜜罐核验派发未启用：不要为普通探索意图携带 target_honeypot_risk_id")
+		}
+		if err := t.targetHoneypotDispatch(it.TargetHoneypotRiskID, id); err != nil {
+			_ = t.ts.SetIntentState(id, "cancelled")
+			return 0, fmt.Errorf("核验子意图派发被拒（意图已取消，勿重复派发）：%w", err)
+		}
 	}
 	// upstream lineage: link each (validated) fact/finding parent → this intent, so
 	// "multiple facts combine into one new intent" is expressible.
@@ -2043,7 +2099,12 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
-		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
+		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(),
+		// add_intent：规划产意图（§37.2：携带 target_honeypot_risk_id 即为离线核验子意图）。
+		t.addIntent(), t.proveGoal(), t.goalMet(),
+		// report_target_honeypot_signal（planner 变体）+ review_target_honeypot（§37.2）：
+		// planner 交接线索（low/medium + analysis_summary）与三态裁定。
+		t.reportTargetHoneypotSignal(), t.reviewTargetHoneypot(),
 		t.killWorkTool(), t.steerWorkTool(),
 		// report_finding：规划态势研判时若自身已确证漏洞，可直接登记（与 worker 同工具）。
 		t.addFinding(),

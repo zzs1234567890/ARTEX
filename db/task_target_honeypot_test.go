@@ -3,6 +3,7 @@ package db
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -395,4 +396,168 @@ func TestTTHCorroborationGatePG(t *testing.T) {
 	if !dec2.EndpointCorroborated {
 		t.Fatalf("cross-intent worker observation must corroborate, got %+v", dec2)
 	}
+}
+
+// --- §37.2 离线核验子意图：一次性派发 + 三态裁决 ---
+
+// TestTTHDispatchReviewPG 全闭环：登记 → 合法派发（payload/anchors 校验）→
+// 重复派发拒绝 → 错误 intent 裁决拒绝 → inconclusive 保持 suspected 且不重派 →
+// confirmed 规避（规则+审计）→ false_positive 关闭（无规则审计）。
+func TestTTHDispatchReviewPG(t *testing.T) {
+	d, taskID, assetID, intentID := tthSetup(t)
+
+	// 登记 detector low 线索（不触发佐证）。
+	dec, err := d.RecordTaskTargetHoneypotSignal(TaskTargetHoneypotInput{
+		TaskID: taskID, AssetID: assetID, IntentID: intentID,
+		Port: 8080, Scheme: "http",
+		Source: "detector", Signal: "deception_fingerprint", Confidence: "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	riskID := dec.Risk.ID
+	if !TTHAutoVerifyEligible(dec.Risk) {
+		t.Fatal("suspected low deception_fingerprint must be auto_verify eligible")
+	}
+
+	// 非法派发 1：核验意图 payload 缺 target_honeypot_risk_id。
+	var badIntent int64
+	if err := d.QueryRow(`INSERT INTO exploration_nodes(exploration_id, kind, payload)
+		VALUES ($1,'intent','{"summary":"bad"}'::jsonb) RETURNING id`,
+		d.explorationIDOf(taskID)).Scan(&badIntent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.DispatchTaskTargetHoneypotVerification(taskID, riskID, badIntent); err == nil {
+		t.Fatal("dispatch without payload marker must be rejected")
+	}
+	_, _ = d.Exec(`DELETE FROM exploration_nodes WHERE id=$1`, badIntent)
+
+	// 非法派发 2：anchors 夹带其他资产。先造第二个资产。
+	var otherAsset int64
+	if err := d.QueryRow(`INSERT INTO assets(type,url,domain,ip,task_ids,last_seen)
+		VALUES ('service','http://other.invalid/','other.invalid','10.9.8.8',ARRAY[$1]::bigint[],$2)
+		RETURNING id`, taskID, time.Now()).Scan(&otherAsset); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = d.Exec(`DELETE FROM assets WHERE id=$1`, otherAsset) }()
+	var badAnchors int64
+	if err := d.QueryRow(`INSERT INTO exploration_nodes(exploration_id, kind, payload)
+		VALUES ($1,'intent', jsonb_build_object('summary','bad anchors','target_honeypot_risk_id',$2::bigint))
+		RETURNING id`, d.explorationIDOf(taskID), riskID).Scan(&badAnchors); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1,$2),($1,$3)`,
+		badAnchors, assetID, otherAsset); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.DispatchTaskTargetHoneypotVerification(taskID, riskID, badAnchors); err == nil {
+		t.Fatal("dispatch with foreign anchors must be rejected")
+	}
+	_, _ = d.Exec(`DELETE FROM exploration_nodes WHERE id=$1`, badAnchors)
+
+	// 合法派发：payload 带 risk_id、anchors 只含线索资产。
+	var verIntent int64
+	if err := d.QueryRow(`INSERT INTO exploration_nodes(exploration_id, kind, payload)
+		VALUES ($1,'intent', jsonb_build_object('summary','离线核验蜜罐线索','target_honeypot_risk_id',$2::bigint))
+		RETURNING id`, d.explorationIDOf(taskID), riskID).Scan(&verIntent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1,$2)`,
+		verIntent, assetID); err != nil {
+		t.Fatal(err)
+	}
+	risk, err := d.DispatchTaskTargetHoneypotVerification(taskID, riskID, verIntent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if risk.VerificationIntentID == nil || *risk.VerificationIntentID != verIntent {
+		t.Fatalf("verification_intent_id = %v, want %d", risk.VerificationIntentID, verIntent)
+	}
+	// 重复派发拒绝（一次性）。
+	if _, err := d.DispatchTaskTargetHoneypotVerification(taskID, riskID, verIntent); err == nil {
+		t.Fatal("second dispatch must be rejected (one-shot)")
+	}
+
+	// 裁决前置：错误的 verification_intent_id 拒绝。
+	if _, err := d.ReviewTaskTargetHoneypot(taskID, riskID, verIntent+99999, "confirmed"); err == nil {
+		t.Fatal("review with foreign verification intent must be rejected")
+	}
+
+	// inconclusive：保持 suspected + 留痕，且 auto_verify 变 false（已派发）。
+	risk, err = d.ReviewTaskTargetHoneypot(taskID, riskID, verIntent, "inconclusive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if risk.Status != TTHStatusSuspected || risk.ReviewVerdict != "inconclusive" {
+		t.Fatalf("after inconclusive: status=%s verdict=%s, want suspected/inconclusive", risk.Status, risk.ReviewVerdict)
+	}
+	if TTHAutoVerifyEligible(risk) {
+		t.Fatal("dispatched risk must not be auto_verify eligible again")
+	}
+
+	// confirmed：精确端点规避（规则+状态+审计同事务）。
+	risk, err = d.ReviewTaskTargetHoneypot(taskID, riskID, verIntent, "confirmed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if risk.Status != TTHStatusAvoided || risk.BlockRuleID == nil {
+		t.Fatalf("after confirmed: status=%s rule=%v, want avoided with rule", risk.Status, risk.BlockRuleID)
+	}
+	var ruleEnabled bool
+	if err := d.QueryRow(`SELECT enabled FROM task_intercept_rules WHERE id=$1`,
+		*risk.BlockRuleID).Scan(&ruleEnabled); err != nil || !ruleEnabled {
+		t.Fatalf("block rule must exist and be enabled (err=%v enabled=%v)", err, ruleEnabled)
+	}
+	var disposalCount int
+	if err := d.QueryRow(`SELECT count(*) FROM intercept_pending
+		WHERE task_id=$1 AND tool_name='honeypot_disposal'`, strconv.FormatInt(taskID, 10)).
+		Scan(&disposalCount); err != nil {
+		t.Fatal(err)
+	}
+	if disposalCount < 1 {
+		t.Fatal("confirmed review must stamp disposal audit")
+	}
+	if _, broken, err := d.VerifyInterceptChain(); err != nil || len(broken) != 0 {
+		t.Fatalf("v8-H chain must verify after disposal (broken=%v err=%v)", broken, err)
+	}
+
+	// false_positive：另一条线索走关闭路径（无规则、有审计）。
+	dec2, err := d.RecordTaskTargetHoneypotSignal(TaskTargetHoneypotInput{
+		TaskID: taskID, AssetID: assetID, IntentID: intentID,
+		Port: 8443, Scheme: "https",
+		Source: "worker", Signal: "inconsistent_service", Confidence: "low",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var verIntent2 int64
+	if err := d.QueryRow(`INSERT INTO exploration_nodes(exploration_id, kind, payload)
+		VALUES ($1,'intent', jsonb_build_object('summary','v2','target_honeypot_risk_id',$2::bigint))
+		RETURNING id`, d.explorationIDOf(taskID), dec2.Risk.ID).Scan(&verIntent2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO exploration_anchors(node_id, asset_id) VALUES ($1,$2)`,
+		verIntent2, assetID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.DispatchTaskTargetHoneypotVerification(taskID, dec2.Risk.ID, verIntent2); err != nil {
+		t.Fatal(err)
+	}
+	risk2, err := d.ReviewTaskTargetHoneypot(taskID, dec2.Risk.ID, verIntent2, "false_positive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if risk2.Status != TTHStatusResolved || risk2.ReviewVerdict != "false_positive" {
+		t.Fatalf("after false_positive: status=%s verdict=%s", risk2.Status, risk2.ReviewVerdict)
+	}
+	if risk2.BlockRuleID != nil {
+		t.Fatal("false_positive must not create a block rule")
+	}
+}
+
+// explorationIDOf 取任务对应的探索图 id（测试辅助）。
+func (d *DB) explorationIDOf(taskID int64) int64 {
+	var expID int64
+	_ = d.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, taskID).Scan(&expID)
+	return expID
 }
