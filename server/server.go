@@ -3428,6 +3428,9 @@ func (s *Server) settingsPayload() map[string]any {
 		"tarpit_max_req_per_host":     s.m.TarpitLimitSetting(),
 		// canary 外泄哨兵（反蜜罐 v7）：任务标记凭据出口命中 = 外泄实锤（403+熔断+打标）。
 		"canary_detect_enabled": s.m.pg.GetBool(settingCanaryDetect, true),
+		// §41.15 P3-E 蜜罐告警联动：蜜罐线索新登记（suspected）→ 通知渠道 fan-out。
+		// 默认关；改完即时生效（每次登记现读）。
+		"honeypot_alert_enabled": s.m.pg.GetBool(settingHoneypotAlertEnabled, false),
 		// 消耗型熔断（反蜜罐 v7 §33.2）：连续 N 个完成意图零 finding → 自动暂停。
 		// 0=关闭；默认 5。每轮规划后读取，即时生效。
 		"dry_round_break": s.m.DryRoundBreakSetting(),
@@ -3509,6 +3512,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		TarpitMaxReqPerHost      *int  `json:"tarpit_max_req_per_host"`
 		CanaryDetectEnabled      *bool `json:"canary_detect_enabled"`
 		DryRoundBreak            *int  `json:"dry_round_break"`
+		// §41.15 P3-E 蜜罐告警联动开关。默认关；改完即时生效（每次登记现读）。
+		HoneypotAlertEnabled *bool `json:"honeypot_alert_enabled"`
 		// 任务 token 预算（反蜜罐 P0 阶段 3）。0=关闭；>0=单任务累计 input+output
 		// 上限。每次 run 开始读取，下一次 run 生效（无需热更钩子）。
 		MaxTaskTokens *int `json:"max_task_tokens"`
@@ -3619,6 +3624,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.AgentWebFetchUA != nil {
 		if err := s.m.pg.SetSetting(settingAgentWebFetchUA, strings.TrimSpace(*req.AgentWebFetchUA)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.HoneypotAlertEnabled != nil {
+		if err := s.m.pg.SetBool(settingHoneypotAlertEnabled, *req.HoneypotAlertEnabled); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

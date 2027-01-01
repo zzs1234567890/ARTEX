@@ -282,6 +282,9 @@ const (
 	settingTarpitMaxReq      = "tarpit_max_req_per_host"
 	settingCanaryDetect      = "canary_detect_enabled"
 	settingDryRoundBreak     = "dry_round_break"
+	// §41.15 P3-E 蜜罐告警联动：TTH 新登记（suspected）→ notification_events
+	// 盲插 → 既有渠道 fan-out（邮件等）。默认关（线索可能批量产生，防刷屏）。
+	settingHoneypotAlertEnabled = pgdb.SettingHoneypotAlertEnabled
 
 	// defaultDryRoundBreak 是消耗型熔断的默认阈值（v7 §33.2）：连续 5 个完成
 	// 意图零 finding 才触发——真实侦察也会连续空手，但很少连到 5。

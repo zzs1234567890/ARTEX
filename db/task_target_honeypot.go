@@ -20,6 +20,7 @@ package db
 //     高风险工作。
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -29,6 +30,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/notify"
 )
 
 // 状态机四态。
@@ -43,6 +46,46 @@ var (
 	ErrTaskTargetHoneypotInvalid  = errors.New("invalid task target honeypot")
 	ErrTaskTargetHoneypotNotFound = errors.New("task target honeypot not found")
 )
+
+// SettingHoneypotAlertEnabled 是 §41.15 P3-E 蜜罐告警联动的 settings 键。
+// 默认关（批判⑥：蜜罐线索可能批量产生，默认开会刷屏）；server 侧经
+// PUT /api/settings 暴露同名 JSON 字段，改完即时生效（每次登记现读）。
+const SettingHoneypotAlertEnabled = "honeypot_alert_enabled"
+
+// honeypotAlertEnabled 读取告警联动开关（未设置/非真值一律 false）。
+func honeypotAlertEnabled(d *DB) bool {
+	if d == nil {
+		return false
+	}
+	v, ok, err := d.GetSetting(SettingHoneypotAlertEnabled)
+	if err != nil || !ok {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "true", "1", "on", "yes":
+		return true
+	}
+	return false
+}
+
+// tthMazeDigest best-effort 读资产的迷宫证据 digest（形状或拓扑，任一非空），
+// 供告警事件体携带。读失败/不存在返回空串，不阻断登记事务。
+func tthMazeDigest(q interface{ QueryRow(string, ...any) *sql.Row }, assetID int64) string {
+	var shape, topo sql.NullString
+	if err := q.QueryRow(`
+		SELECT COALESCE(extra->'honeypot_maze'->>'digest',''),
+		       COALESCE(extra->'honeypot_maze'->'topology'->>'digest','')
+		FROM assets WHERE id=$1`, assetID).Scan(&shape, &topo); err != nil {
+		return ""
+	}
+	if shape.Valid && shape.String != "" {
+		return shape.String
+	}
+	if topo.Valid {
+		return topo.String
+	}
+	return ""
+}
 
 // 置信度权重：佐证升级的门槛是权重和 ≥3（§37.1）。
 func targetHoneypotEvidenceWeight(confidence string) int {
@@ -501,6 +544,29 @@ func (d *DB) RecordTaskTargetHoneypotSignal(in TaskTargetHoneypotInput) (TaskTar
 	decision.AssetClusterCorroborated, err = assetClusterCorroborated(tx, in.TaskID, hostKey)
 	if err != nil {
 		return TaskTargetHoneypotSignalDecision{}, err
+	}
+	// §41.15 P3-E 蜜罐告警联动：新登记/有变化且仍为 suspected → 事务内盲插
+	// honeypot_alert 事件，复用既有 notification_events fan-out 渠道（批判⑨：
+	// 最小闭环，不改投递逻辑）。开关默认关；仅在 Changed 时发——同信号幂等
+	// 重放（扫描器 90s 一轮，digest 不变）不产生推送噪音。事件登记失败不影响
+	// 线索登记（RecordNotificationEventTx 的保存点语义）。
+	if decision.Changed && risk.Status == TTHStatusSuspected && honeypotAlertEnabled(d) {
+		snapshot := notify.Snapshot{
+			Kind:      notify.EventHoneypotAlert,
+			TaskID:    risk.TaskID,
+			VulnClass: "honeypot",
+			Name:      risk.Signal,
+			// Severity 借用置信度语义（low/medium/high），渠道的 min_severity
+			// 过滤因此对蜜罐告警同样生效。
+			Severity: risk.Confidence,
+			AssetIDs: []int64{risk.AssetID},
+			Summary: fmt.Sprintf("疑似蜜罐/迷宫线索：信号 %s（来源 %s，置信度 %s）登记于端点 %s:%d/%s",
+				risk.Signal, risk.Source, risk.Confidence, hostKey, risk.TargetPort, risk.TargetScheme),
+		}
+		if dg := tthMazeDigest(tx, risk.AssetID); dg != "" {
+			snapshot.Summary += "，证据 digest=" + dg
+		}
+		RecordNotificationEventTx(context.Background(), tx, notify.EventHoneypotAlert, 0, snapshot)
 	}
 	if err := tx.Commit(); err != nil {
 		return TaskTargetHoneypotSignalDecision{}, err

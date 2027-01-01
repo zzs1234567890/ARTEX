@@ -25,6 +25,9 @@ const (
 const (
 	EventFindingCreated       = "finding_created"
 	EventFindingStatusChanged = "finding_status_changed"
+	// EventHoneypotAlert 蜜罐线索告警（反蜜罐 §41.15 P3-E）：task_target_honeypots
+	// 新登记（suspected）时盲插。finding_id 恒为 0——它不是漏洞事实。
+	EventHoneypotAlert = "honeypot_alert"
 )
 
 // InitKind 是 config 里为空的 kind 的兜底值。

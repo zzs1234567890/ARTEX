@@ -440,9 +440,10 @@ func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL st
 		FromStatus: snap.FromStatus,
 		ToStatus:   snap.ToStatus,
 	}
-	if baseURL != "" {
+	if baseURL != "" && snap.Kind != notify.EventHoneypotAlert {
 		// 详情页路由见 web/src/app/(main)/function/findings/detail/page.tsx，
-		// 它从 query 参数 id 读取漏洞 id。
+		// 它从 query 参数 id 读取漏洞 id。蜜罐告警不是漏洞事实（finding_id 恒 0），
+		// 不生成误导性的详情回链。
 		item.DetailURL = fmt.Sprintf("%s/function/findings/detail?id=%d", baseURL, snap.FindingID)
 	}
 	return item, nil
