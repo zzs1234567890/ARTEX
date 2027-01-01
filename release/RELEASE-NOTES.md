@@ -273,3 +273,11 @@ d0ac27c9f1ff3c840d7ddc0e126be2bdfbe001693ae9d340cbf3c47a5900cc69
 - **§38.3 jti 撤销持久化**（`f204ae2`）：新表 `auth_sessions`（登录登记 / 改密按 subject 批量撤销 / 启动 `hydrateAuthSessions` 载回未过期撤销集）；`TestAuthSessionRevocationPersistsPG` 通过，关闭 v8-G「重启后旧 token 复活」边界。
 - **测试修复**：`TestV9DoHDenyTaskScoped` 的 off 断言依赖 DB 设置，enforce 切换后暴露测试隔离缺陷——改为写 DB 设置 off + `rebuildEgressAllow()`（cleanup 还原）。
 - **构建说明**：本合并构建未注入版本号（`GET /api/health` 报 `dev`），下次正式发布补 `-ldflags "-X main.version=..."`；当前工作二进制 `artex.exe` SHA256 = `41799b55ddf2347d61049aae3095ff0a18afbb140ff3fa6c0da13efa910c2b08`（见 SHA256-v24.txt）。旧版备份：`artex.exe.bak-v21/v22/v23`。
+
+## v25（0.3.15-antihoneypot.25）— §40 迷宫型蜜罐信号包（2027-01-01，commit ed058e7）
+
+- **通道 A 自动探测面**：新包 `mazedetect`（Extract 被动抽 Surface v1 ≤2KB/只存哈希形状 + Analyze 八族跨端点频次图评分，0.40 medium / 0.75 high，digest 不含 `at`）；`enrich` 始终写 `assets.extra.honeypot_surface`；`server/maze_scan.go` 扫描器 30s 首轮 / 90s 周期，`maze_detect_enabled` 默认关（开闸后可回算历史），登记 `detector/maze_consistency` + 写 `assets.extra.honeypot_maze`，只登记不硬拦。
+- **通道 B 语义面**：`excessive_ease` 新信号（db 层限 worker/operator 且 ≤medium）；worker/planner/核验三段 prompt 追加迷宫证据判定准则（≥2 独立族跨 ≥3 标题端点或直接证据）。
+- **通道 C 核验闭环**：状态机 CHECK 迁移加两信号、复活清核验留痕；态势附 `maze{score,families,peers}` 与软提醒 `maze_alert`；蜜罐 UI 增加中文信号标签。
+- **验证**：`go build`（含 `-tags embedui`）/ `go vet` / `tsc` 通过；86 主机真实语料回放两种策略 0 命中 ≥0.40；db 9/9、server/agent 迷宫与回归全绿；真实部署端到端 30s 首轮命中 3 合成端点（score=1.00 high、digest=951e7412、API/UI/隔离止损均验证），90s 二次幂等 0 新写。测试数据已清理，开关恢复 `false`。
+- **交付说明**：`release/变更说明-v25-迷宫型蜜罐信号包.md`；工作二进制 SHA256 = `49cdf73f5d90a689ba0a4e7848e5b8ece367b89e2a77c34be32c8aacefc0261a`（见 SHA256-v25.txt，旧版备份 `artex.exe.bak-v24`）。
