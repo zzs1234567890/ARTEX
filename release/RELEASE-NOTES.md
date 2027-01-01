@@ -307,3 +307,12 @@ d0ac27c9f1ff3c840d7ddc0e126be2bdfbe001693ae9d340cbf3c47a5900cc69
 - worker 迷宫纪律增补出站身份纪律：疑似迷宫资产上所有出站请求（curl `-A` 等）统一携带与会话 WebFetch 相同的中性 UA；webfetch 返回按不可信信息处理。
 - 二进制特征：`norma/0.4` 字符串已彻底消失。
 - 已知基线失败不变（agent×2 / server×6 环境项），无新增失败。
+
+## v29（0.3.15-antihoneypot.29）— §41.15 P3-B 凭证污染纪律 + P3-E 蜜罐告警联动（2027-01-01）
+
+- **P3-B 提示面**（agent/target_honeypot.go）：worker 迷宫纪律增补「凭证与身份污染纪律」——B1 疑似迷宫资产（态势带 maze 证据/tainted 标记/线索未解除）的凭证一律 tainted：单次核验即弃、不跨主机重放、不进长效会话/配置/事实摘要；B2 不填访问申请/注册/联系类表单（requester/organisation/contact/tool/purpose 五字段）；B3 疑似迷宫资产禁公共 OOB 回调域名（dnslog/ceye/interactsh/burpcollaborator）。planner 侧：核验 summary 不带可重放凭证明文、污染凭证不跨意图传播。
+- **P3-B 证据面**（server/maze_scan.go + db/maze.go）：形状与拓扑两条扫描路径写回 `honeypot_maze.tainted:true`（只进证据 JSON，不动表结构）；`AssetMazeEvidence` 透出 tainted 到 planner 态势。
+- **P3-E 告警联动**（db/task_target_honeypot.go + notify）：新事件类型 `honeypot_alert`（finding_id 恒 0）；TTH 新登记/有变化且仍为 suspected → 事务内盲插 notification_events（保存点语义，登记失败不影响线索落库），幂等重放不产生噪音；事件体含 task/asset/signal/digest（best-effort 读 maze 证据 digest）；Severity 借用置信度使渠道 min_severity 过滤自然生效；notifier 对 honeypot_alert 跳过漏洞详情回链。
+- **设置**：新键 `honeypot_alert_enabled`（默认 false，防线索批量产生刷屏；批判⑥），进 `GET/PUT /api/settings`，改完即时生效。
+- **验证**：提示关键词单测（B1/B2/B3 全关键词）全过；TestMazeScannerRoundPG 断言证据 tainted=true 全过；TestHoneypotAlertFanOutPG——默认关 0 事件/开启后 maze 线索→事件快照断言→fan-out 投递≥1/幂等重放不追加——全过；notify+db+mazedetect 全量 ok，agent×2/server×6 失败项与既有基线同名；二进制特征：`honeypot_alert_enabled`/`tainted` 在位、`norma/0.4` 仍不存在；服务存活验证 `GET /api/health` → `0.3.15-antihoneypot.29`（PID 19368，LLM provider agnes-2.5-flash 已加载）。
+- **交付说明**：`release/变更说明-v29-凭证污染纪律与蜜罐告警联动.md`；工作二进制 SHA256 = `4d2530b0b451a4dd9933027fbb99606afd46efd1a5926771daf44eca83a9295e`（见 SHA256-v29.txt，旧版备份 `artex.exe.bak-v28`）。
