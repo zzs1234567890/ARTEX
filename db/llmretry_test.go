@@ -15,6 +15,8 @@ func TestProfileRetryRoundTrip(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	defer d.Close()
+	// 防御性预清理：固定名 profile 在上次运行异常中断时可能残留。
+	_, _ = d.Exec(`DELETE FROM llm_profiles WHERE name LIKE 't-retry-%'`)
 
 	want := RetryOverride{
 		Connect: RetryRule{Attempts: 5, IntervalMS: 2000},
@@ -72,6 +74,7 @@ func TestProfileRetryClampedOnSave(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	defer d.Close()
+	_, _ = d.Exec(`DELETE FROM llm_profiles WHERE name LIKE 't-retry-%'`)
 
 	id, err := d.SaveProfile(&LLMProfile{
 		Name: "t-retry-clamp", Format: "openai", Model: "m", APIKey: "k",

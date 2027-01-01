@@ -1056,7 +1056,11 @@ CREATE TRIGGER trg_intercept_rules_upd BEFORE UPDATE ON intercept_rules
 
 CREATE TABLE IF NOT EXISTS intercept_pending (
     id              BIGSERIAL PRIMARY KEY,
-    rule_id         BIGINT REFERENCES intercept_rules(id) ON DELETE SET NULL,
+    -- rule_id 为多态引用：普通拦截流引用全局 intercept_rules(id)，
+    -- §37.1 蜜罐止损审计引用 task_intercept_rules(id)（见 stampTTHDisposalAudit）。
+    -- 因 FK 只能指向单表且历史 ID 恰好重叠导致长期未暴露，v15 起移除该 FK，
+    -- 语义由 decision_source 区分。
+    rule_id         BIGINT,
     conversation_id BIGINT REFERENCES conversations(id) ON DELETE CASCADE,
     task_id         TEXT,
     agent_name      TEXT NOT NULL DEFAULT '',
@@ -1083,6 +1087,9 @@ UPDATE intercept_pending SET decision_source=CASE WHEN rule_id IS NOT NULL THEN 
 -- 旧行/归档恢复行两列为空串 → 校验时跳过（legacy），新写入行自动起链。
 ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS prev_hash TEXT NOT NULL DEFAULT '';
 ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS row_hash  TEXT NOT NULL DEFAULT '';
+-- v15（§41 P2 期间修复）：rule_id 多态（全局规则 / 任务止损规则），移除单表 FK。
+-- 每次启动幂等重放；不影响既有二进制读取。
+ALTER TABLE intercept_pending DROP CONSTRAINT IF EXISTS intercept_pending_rule_id_fkey;
 
 -- =====================================================================
 -- L. 漏洞发现持久化

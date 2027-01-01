@@ -19,6 +19,9 @@ func TestPoolProfilesOrder(t *testing.T) {
 	}
 	defer d.Close()
 
+	// 防御性预清理：固定名 profile 在上次运行异常中断时可能残留。
+	_, _ = d.Exec(`DELETE FROM llm_profiles WHERE name LIKE 't-pool-%'`)
+
 	mk := func(name string, priority int, exclude bool, key string) int64 {
 		id, err := d.SaveProfile(&LLMProfile{
 			Name: name, Format: "openai", Model: "m", APIKey: key,

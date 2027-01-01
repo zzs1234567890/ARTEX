@@ -289,3 +289,12 @@ d0ac27c9f1ff3c840d7ddc0e126be2bdfbe001693ae9d340cbf3c47a5900cc69
 - **态势与 UI**：`maze_alert` 合并两类迷宫线索（仍软提醒）；证据附 `{L,B,C,T,G,R,chain_nodes}`；核验 prompt 增「真实大内网 vs 无出口 tarpit」区分；两个蜜罐页 `SIGNAL_LABEL` 增 `maze_topology → 迷宫线索链`。
 - **验证**：`go build`（含 `-tags embedui`）/ `go vet` / 前端静态导出全通过；真实 PG + v26 服务注入 10 跳合成链，30s 首轮登记 `L=10 B=0.90 C=0.00 T=2 R=0.90 digest=t1:dbd36b45ec1a`，任务与总览 API 均返回该线索，90s 二次扫描 0 新写；测试数据已清理、两开关恢复 `false`。
 - **交付说明**：`release/变更说明-v26-线索链拓扑通道.md`；工作二进制 SHA256 = `f85cc82f3c97bc9859f68cbc18896c76cc3d37e5574003eda79caef35beec451`（见 SHA256-v26.txt，旧版备份 `artex.exe.bak-v25`）。
+
+## v27（0.3.15-antihoneypot.27）— §41 P2 被动证据补全（2027-01-01）
+
+- **Surface v1 追加 5 字段**：`idm`（id↔identity 哈希对）/`dup`（identity 重复）/`ord`（id 非升序）/`n404`（低热度路径 404 行为桶）/`hit`（扫描词命中桶），全为哈希/计数/比率，不存原始正文。
+- **5 个被动证据族**：`idm .25 / dup .20 / ord .20 / n404 .30 / hit .20`；硬门槛 ≥2 新族同时成立才计分，digest 带 `alg=2` 前缀与 v1 隔离；单族资格沿用 artifactQualified（idm 冲突需跨端点，n404 桶 ≥3 样本 ≥50%，hit 桶 ≥8 样本 ≥50%）。
+- **被动 traffic 桥**：`maze_traffic_evidence` 独立开关（默认 false）；扫描时只读任务授权主机的流量索引（≤256 主机 / ≤20000 条 / 4KB 截断），内存填充 n404/hit，不回写 surface、不发网络请求。
+- **既有 bug 修复**：移除 `intercept_pending.rule_id` 的错误单表 FK（多态引用全局/任务止损规则，历史上靠 ID 重叠侥幸通过），`DeleteInterceptRule` 显式补回 `ON DELETE SET NULL`；测试卫生修复（CompanyScope 残留清理、llm 固定名预清理）。
+- **验证**：`go build`（含 embedui）/`go vet`/`tsc` 通过；`go test ./db` 全绿；86 主机语料 `plain`/`traffic_evidence` 双模式回放均 0 命中；真实 PG + v27 服务注入合成流量，90s 周期命中 `families=[n404 hit] score=0.50 medium digest=a5af6a50`（alg=2），幂等确认，开关关闭后 0 登记。测试数据已清理，三开关恢复 false。
+- **交付说明**：`release/变更说明-v27-被动证据补全.md`；工作二进制 SHA256 = `8d5c1a9cd482fdd2a8e2b30f0871fbdc3b35e54138cbe3cb83fb0d10c3d22134`（见 SHA256-v27.txt，旧版备份 `artex.exe.bak-v26`）。

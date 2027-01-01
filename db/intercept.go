@@ -94,10 +94,23 @@ RETURNING `+interceptRuleCols,
 	return scanInterceptRule(row)
 }
 
-// DeleteInterceptRule removes a rule.
+// DeleteInterceptRule removes a rule. intercept_pending.rule_id is a
+// polymorphic reference (global rules here + §37.1 task stop-loss rules), so
+// the single-table FK was dropped (schema v15); replicate the old
+// ON DELETE SET NULL semantics explicitly for global rules.
 func (d *DB) DeleteInterceptRule(id int64) error {
-	_, err := d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, id)
-	return err
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE intercept_pending SET rule_id=NULL WHERE rule_id=$1`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM intercept_rules WHERE id=$1`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ToggleInterceptRule flips the enabled state of a rule.

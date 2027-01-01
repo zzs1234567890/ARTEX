@@ -57,7 +57,7 @@ func TestCorpusReplayNoFindings(t *testing.T) {
 	}
 	defer db.Close()
 	rows, err := db.Query(`
-		SELECT e.host, e.status, COALESCE(e.content_type,''), COALESCE(b.resp_head,''), b.resp_body
+		SELECT e.host, e.status, COALESCE(e.content_type,''), COALESCE(e.url_template,''), COALESCE(b.resp_head,''), b.resp_body
 		FROM exchanges e JOIN exchange_bodies b ON b.id = e.id
 		ORDER BY e.host, e.id`)
 	if err != nil {
@@ -73,11 +73,12 @@ func TestCorpusReplayNoFindings(t *testing.T) {
 		body    []byte
 	}
 	byHost := map[string][]probe{}
+	var allExchanges []TrafficExchange
 	for rows.Next() {
-		var host, ct, respHead string
+		var host, ct, path, respHead string
 		var status int
 		var body []byte
-		if err := rows.Scan(&host, &status, &ct, &respHead, &body); err != nil {
+		if err := rows.Scan(&host, &status, &ct, &path, &respHead, &body); err != nil {
 			t.Fatalf("scan: %v", err)
 		}
 		st, h, err := parseRawResponse(respHead)
@@ -88,6 +89,9 @@ func TestCorpusReplayNoFindings(t *testing.T) {
 			h.Set("Content-Type", ct)
 		}
 		byHost[host] = append(byHost[host], probe{host: host, status: st, headers: h, title: extractPageTitle(body), body: body})
+		allExchanges = append(allExchanges, TrafficExchange{
+			Host: host, Path: cleanTrafficPath(path), Method: "GET", Status: st, RespBody: body,
+		})
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
@@ -143,18 +147,40 @@ func TestCorpusReplayNoFindings(t *testing.T) {
 			})
 		}
 	}
+	// §41.6 C: replay with maze_traffic_evidence enabled as well (passive only).
+	allowed := make(map[string]bool, len(hosts))
+	for _, h := range hosts {
+		allowed[h] = true
+	}
+	trafficEv := ExtractTrafficEvidence(allExchanges, allowed)
+
 	for name, eps := range strategies {
-		findings := Analyze(eps, now)
-		t.Logf("strategy=%s hosts=%d endpoints=%d findings=%d", name, len(hosts), len(eps), len(findings))
-		for _, f := range findings {
-			var host, title string
-			for _, e := range eps {
-				if e.AssetID == f.AssetID {
-					host, title = e.Host, e.Title
+		for _, mode := range []string{"plain", "traffic_evidence"} {
+			input := eps
+			if mode == "traffic_evidence" {
+				input = make([]Endpoint, len(eps))
+				copy(input, eps)
+				for i := range input {
+					cp := *input[i].Surface
+					if bucket, ok := trafficEv.HostN404[input[i].Host]; ok {
+						cp.N404 = bucket
+					}
+					cp.Hit = trafficEv.Hit
+					input[i].Surface = &cp
 				}
 			}
-			t.Errorf("FALSE POSITIVE strategy=%s host=%s title=%q score=%.2f conf=%s families=%v peers=%d digest=%s",
-				name, host, title, f.Score, f.Confidence, f.Families, f.Peers, f.Digest)
+			findings := Analyze(input, now)
+			t.Logf("strategy=%s mode=%s hosts=%d endpoints=%d findings=%d", name, mode, len(hosts), len(input), len(findings))
+			for _, f := range findings {
+				var host, title string
+				for _, e := range input {
+					if e.AssetID == f.AssetID {
+						host, title = e.Host, e.Title
+					}
+				}
+				t.Errorf("FALSE POSITIVE strategy=%s mode=%s host=%s title=%q score=%.2f conf=%s families=%v peers=%d digest=%s",
+					name, mode, host, title, f.Score, f.Confidence, f.Families, f.Peers, f.Digest)
+			}
 		}
 	}
 }

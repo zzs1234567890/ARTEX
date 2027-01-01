@@ -33,11 +33,12 @@ import (
 )
 
 const (
-	settingMazeDetectEnabled   = "maze_detect_enabled"
-	settingMazeTopologyEnabled = "maze_topology_enabled"
-	mazeScanInterval           = 90 * time.Second
-	mazeScanInitialDelay       = 30 * time.Second
-	mazeScanTaskLimit          = 200
+	settingMazeDetectEnabled    = "maze_detect_enabled"
+	settingMazeTopologyEnabled  = "maze_topology_enabled"
+	settingMazeTrafficEvidence  = "maze_traffic_evidence"
+	mazeScanInterval            = 90 * time.Second
+	mazeScanInitialDelay        = 30 * time.Second
+	mazeScanTaskLimit           = 200
 )
 
 // mazeSettingEnabled 读取布尔型设置键（未设置/非真值一律 false）。
@@ -61,6 +62,9 @@ func mazeDetectEnabled(pg *db.DB) bool { return mazeSettingEnabled(pg, settingMa
 
 // mazeTopologyEnabled 读取 §41 P1 拓扑通道开关。默认关（§41.9-3）。
 func mazeTopologyEnabled(pg *db.DB) bool { return mazeSettingEnabled(pg, settingMazeTopologyEnabled) }
+
+// mazeTrafficEvidenceEnabled 读取 §41 P2 被动 traffic 统计开关。默认关（§41.9-5）。
+func mazeTrafficEvidenceEnabled(pg *db.DB) bool { return mazeSettingEnabled(pg, settingMazeTrafficEvidence) }
 
 // runMazeScanner 是扫描器主循环：启动后 30s 先跑一轮，之后每 90s 一轮。
 func (s *Server) runMazeScanner() {
@@ -170,6 +174,8 @@ func (s *Server) mazeScanTask(taskID int64, rows []db.MazeEndpoint, now time.Tim
 	if len(endpoints) < mazedetect.MinEndpoints {
 		return 0
 	}
+	// §41 P2: 默认关；开启时也只读既有 traffic 缓存，且严格限定本任务授权主机。
+	s.mazeApplyTrafficEvidence(endpoints)
 	findings := mazedetect.Analyze(endpoints, now)
 	if len(findings) == 0 {
 		return 0

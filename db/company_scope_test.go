@@ -343,6 +343,13 @@ func TestCompanyScopeAttribution(t *testing.T) {
 		t.Fatalf("UpsertCompany: %v", err)
 	}
 
+	// 清理：scope 行无级联（companies 删除不会带走 company_scope），必须显式删，
+	// 否则固定 CIDR 198.51.100.0/24 残留会污染下一次运行的归属判定。
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM company_scope WHERE company_id=$1`, cid)
+		_, _ = d.Exec(`DELETE FROM companies WHERE id=$1`, cid)
+	})
+
 	// a pre-existing asset (inserted BEFORE any scope) — must be back-filled.
 	preID, err := as.UpsertSubdomain(UpsertSubdomainReq{Domain: sub})
 	if err != nil {

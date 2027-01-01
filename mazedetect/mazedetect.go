@@ -64,6 +64,14 @@ const (
 // Surface is the compact fingerprint of one HTTP probe response
 // (assets.extra.honeypot_surface, v=1). Every field is a hash, shape or
 // bounded scalar — never raw body text or raw token values.
+//
+// §41 P2 appends five optional fields to v1 (Version stays 1 so historical
+// surfaces remain analyzable; absent fields simply skip the new families):
+//   - Idm:  "idHash:identityHash" pairs for passive id↔identity mapping
+//   - Dup:  duplicate-entity count within one list (cap 16)
+//   - Ord:  out-of-order time-pair count in single-time-key lists (cap 16)
+//   - N404: "hits/total" for low-popularity paths returning 200 vs normal 404
+//   - Hit:  "hits/total" for scan-word paths (denominator ≥8 to emit)
 type Surface struct {
 	V   int      `json:"v"`
 	At  int64    `json:"at"` // probe time (unix seconds); excluded from digests
@@ -83,6 +91,11 @@ type Surface struct {
 	JB  bool     `json:"jb,omitempty"`  // application/json declared but invalid
 	Hm  string   `json:"hm,omitempty"`  // "pageFamily|serverFamily" mismatch
 	Bh  string   `json:"bh,omitempty"`  // normalized body hash (16 hex)
+	Idm []string `json:"idm,omitempty"` // §41 P2: "idHash:identityHash" pairs (≤16)
+	Dup int      `json:"dup,omitempty"` // §41 P2: duplicate entities within a list (≤16)
+	Ord int      `json:"ord,omitempty"` // §41 P2: time inversion pairs (≤16)
+	N404 string  `json:"n404,omitempty"` // §41 P2: "hits/total" passive soft-404
+	Hit  string  `json:"hit,omitempty"`  // §41 P2: "hits/total" scan-word hit bucket
 }
 
 // Endpoint is one task HTTP service endpoint fed to Analyze.
@@ -113,28 +126,48 @@ type Finding struct {
 // ---------------------------------------------------------------------------
 
 // familyOrder is fixed (descending weight) so Families output is deterministic.
-var familyOrder = []string{"sen", "tok", "err", "xh", "tot", "cad", "ck", "hdr"}
+// §41 P2 appends five passive-evidence families after the §40 eight; existing
+// v1 surfaces emit no artifacts for them, so §40 digests stay byte-identical.
+var familyOrder = []string{
+	"sen", "tok", "n404", "err", "idm", "xh", "dup", "ord",
+	"tot", "cad", "hit", "ck", "hdr",
+}
 
 // familyWeight is calibrated against the real 86-host corpus (§40.3 v3.1):
 // only sen may reach MarkScore alone; ck/hdr are empirically shared by
 // unrelated hosts (CDNs / multi-brand companies) and stay "seasoning only".
+// §41.3.3 adds five passive families with conservative weights; at least
+// two independent new families must hold before any of them may contribute.
 var familyWeight = map[string]float64{
-	"sen": 0.45,
-	"tok": 0.35,
-	"err": 0.30,
-	"xh":  0.25,
-	"tot": 0.20,
-	"cad": 0.20,
-	"ck":  0.15,
-	"hdr": 0.10,
+	"sen":  0.45,
+	"tok":  0.35,
+	"n404": 0.30,
+	"err":  0.30,
+	"idm":  0.25,
+	"xh":   0.25,
+	"dup":  0.20,
+	"ord":  0.20,
+	"tot":  0.20,
+	"cad":  0.20,
+	"hit":  0.20,
+	"ck":   0.15,
+	"hdr":  0.10,
+}
+
+// newFamilies are §41 P2's passive evidence families, gated by minNewFamilies.
+var newFamilies = map[string]bool{
+	"n404": true, "idm": true, "dup": true, "ord": true, "hit": true,
 }
 
 const (
-	modHm       = 0.15
-	modBroken   = 0.10
-	modStale    = 0.05
-	modCap      = 0.25
-	titleBucket = 2
+	minNewFamilies = 2
+	modHm          = 0.15
+	modBroken      = 0.10
+	modStale       = 0.05
+	modCap         = 0.25
+	titleBucket    = 2
+	maxIdmPairs    = 16
+	maxAnomalyCount = 16
 )
 
 // ---------------------------------------------------------------------------
@@ -271,6 +304,8 @@ func Extract(status int, headers http.Header, body []byte, now time.Time) *Surfa
 		}
 		s.Tot = jsonTotals(parsed)
 		s.Cad = findCadence(parsed, 0)
+		// §41 P2: passive entity consistency (id↔identity, duplicates, order).
+		s.Idm, s.Dup, s.Ord = extractEntityAnomalies(parsed, true)
 	} else if status >= 400 && isHTMLCT(ct) {
 		s.Err = htmlErrorHash(raw, status)
 	}
@@ -1271,6 +1306,19 @@ func (s *Surface) trimBudget() {
 			if len(s.Tot) == 0 {
 				s.Tot = nil
 			}
+		case len(s.Idm) > 0:
+			s.Idm = s.Idm[:len(s.Idm)/2]
+			if len(s.Idm) == 0 {
+				s.Idm = nil
+			}
+		case s.Ord > 0:
+			s.Ord = 0
+		case s.Dup > 0:
+			s.Dup = 0
+		case s.N404 != "":
+			s.N404 = ""
+		case s.Hit != "":
+			s.Hit = ""
 		default:
 			s.Bh = ""
 			s.Nd = 0
@@ -1317,6 +1365,23 @@ func surfaceArtifacts(family string, s *Surface) []string {
 		if s.Hdr != "" {
 			return []string{s.Hdr}
 		}
+	case "dup":
+		if s.Dup > 0 {
+			return []string{strconv.Itoa(s.Dup)}
+		}
+	case "ord":
+		if s.Ord > 0 {
+			return []string{strconv.Itoa(s.Ord)}
+		}
+	case "n404":
+		if passiveBucketPositive(s.N404, 3, 2, 0.5) {
+			return []string{"pos"}
+		}
+	case "hit":
+		if passiveBucketPositive(s.Hit, 8, 4, 0.5) {
+			return []string{"pos"}
+		}
+	// idm pairs are aggregated cross-endpoint in Analyze before scoring.
 	}
 	return nil
 }
@@ -1357,8 +1422,65 @@ func artifactQualified(family, artifact string, nodes map[int]bool, eps []Endpoi
 		// Extraction already dropped generic/CDN headers; value shape "-"
 		// (empty) never leaves Extract.
 		return !strings.HasSuffix(artifact, ":-")
+	case "dup", "ord":
+		n, err := strconv.Atoi(artifact)
+		return err == nil && n >= 1 && n <= maxAnomalyCount
+	case "n404", "hit":
+		return artifact == "pos"
 	}
 	return true
+}
+
+// idmConflictEndpoints finds endpoints whose hashed id↔identity pairs conflict
+// across the task (same id mapped to ≥2 identities, or same identity to ≥2 ids).
+// It applies the same ≥3 endpoints / ≥2 title buckets qualification as §40.
+func idmConflictEndpoints(eps []Endpoint) map[int]bool {
+	byID := make(map[string]map[string]bool)
+	byIdent := make(map[string]map[string]bool)
+	pairOwner := make(map[string]map[int]bool)
+	for i, ep := range eps {
+		if ep.Surface == nil {
+			continue
+		}
+		for _, p := range ep.Surface.Idm {
+			parts := strings.SplitN(p, ":", 2)
+			if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+				continue
+			}
+			if byID[parts[0]] == nil {
+				byID[parts[0]] = make(map[string]bool)
+			}
+			byID[parts[0]][parts[1]] = true
+			if byIdent[parts[1]] == nil {
+				byIdent[parts[1]] = make(map[string]bool)
+			}
+			byIdent[parts[1]][parts[0]] = true
+			if pairOwner[p] == nil {
+				pairOwner[p] = make(map[int]bool)
+			}
+			pairOwner[p][i] = true
+		}
+	}
+	out := make(map[int]bool)
+	for p, owners := range pairOwner {
+		parts := strings.SplitN(p, ":", 2)
+		if len(byID[parts[0]]) > 1 || len(byIdent[parts[1]]) > 1 {
+			for i := range owners {
+				out[i] = true
+			}
+		}
+	}
+	if len(out) < MinEndpoints {
+		return nil
+	}
+	buckets := make(map[string]struct{})
+	for i := range out {
+		buckets[TitleBucket(eps[i].Title)] = struct{}{}
+	}
+	if len(buckets) < 2 {
+		return nil
+	}
+	return out
 }
 
 // Analyze scores a task's endpoints. The input slice is not mutated. Findings
@@ -1427,6 +1549,10 @@ func Analyze(endpoints []Endpoint, now time.Time) []Finding {
 			qual[fam][a] = set
 		}
 	}
+	// §41 P2 idm is a cross-endpoint conflict, not a shared artifact value.
+	if conflict := idmConflictEndpoints(eps); len(conflict) > 0 {
+		qual["idm"] = map[string]map[int]bool{"conflict": conflict}
+	}
 
 	nowDay := now.Unix() / 86400
 	var findings []Finding
@@ -1443,6 +1569,22 @@ func Analyze(endpoints []Endpoint, now time.Time) []Finding {
 					peers[j] = true
 				}
 			}
+		}
+		if len(famArts) == 0 {
+			continue
+		}
+		// §41.3.3: at least two independent new families must hold before any
+		// of them contributes; a lone new family never scores.
+		newCount := 0
+		var loneNew string
+		for fam := range famArts {
+			if newFamilies[fam] {
+				newCount++
+				loneNew = fam
+			}
+		}
+		if newCount == 1 {
+			delete(famArts, loneNew)
 		}
 		if len(famArts) == 0 {
 			continue
@@ -1485,7 +1627,11 @@ func Analyze(endpoints []Endpoint, now time.Time) []Finding {
 			conf = "high"
 		}
 		sort.Strings(artList)
-		h := sha1.Sum([]byte(strings.Join(artList, "\n") + "\npeers=" + strconv.Itoa(len(peers))))
+		prefix := ""
+		if newCount >= minNewFamilies {
+			prefix = "alg=2\n"
+		}
+		h := sha1.Sum([]byte(prefix + strings.Join(artList, "\n") + "\npeers=" + strconv.Itoa(len(peers))))
 		findings = append(findings, Finding{
 			AssetID:    ep.AssetID,
 			Port:       ep.Port,
