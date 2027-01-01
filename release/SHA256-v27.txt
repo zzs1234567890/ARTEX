@@ -1,0 +1,4 @@
+SHA256 (artex.exe, 0.3.15-antihoneypot.27)
+8d5c1a9cd482fdd2a8e2b30f0871fbdc3b35e54138cbe3cb83fb0d10c3d22134  artex.exe
+旧版备份：artex.exe.bak-v26（0.3.15-antihoneypot.26）
+生成时间：2027-01-01 20:44 CST（构建命令：ARTEX_SKIP_FRONTEND=1 go build -tags embedui -ldflags "-X main.version=0.3.15-antihoneypot.27" -o artex.exe ./cmd/artex）
