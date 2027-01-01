@@ -195,8 +195,12 @@ func TestV9DoHDenyTaskScoped(t *testing.T) {
 	if d := st.checkTask(42, "pypi.org"); !d.Allowed {
 		t.Fatalf("pypi.org must stay allowed, got %+v", d)
 	}
-	// Off mode: DoH check no-ops entirely.
-	st.policy.Store(egressallow.New(egressallow.ModeOff, "pypi.org"))
+	// Off mode: DoH check no-ops entirely. The task path builds its policy
+	// from the DB setting and caches it (60s TTL), so flip the setting and
+	// rebuild (bumps gen to invalidate the cached task policy). Cleanup
+	// restores the original setting.
+	_ = pg.SetSetting(settingEgressAllowMode, "off")
+	st.rebuildEgressAllow()
 	if d := st.checkTask(42, "dns.google"); d.Blocked {
 		t.Fatalf("off mode must not block DoH, got %+v", d)
 	}
@@ -425,11 +429,11 @@ func TestEgressViolationKind(t *testing.T) {
 
 func TestNormalizeEgressAllowHost(t *testing.T) {
 	ok := map[string]string{
-		"GitHub.com":       "github.com",
-		"  pypi.org  ":     "pypi.org",
-		".example.com":     ".example.com",
-		"10.0.0.0/8":       "10.0.0.0/8",
-		"127.0.0.1:8080":   "127.0.0.1:8080",
+		"GitHub.com":          "github.com",
+		"  pypi.org  ":        "pypi.org",
+		".example.com":        ".example.com",
+		"10.0.0.0/8":          "10.0.0.0/8",
+		"127.0.0.1:8080":      "127.0.0.1:8080",
 		"registry.npmjs.org.": "registry.npmjs.org",
 	}
 	for in, want := range ok {

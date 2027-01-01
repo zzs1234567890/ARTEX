@@ -256,3 +256,20 @@ d0ac27c9f1ff3c840d7ddc0e126be2bdfbe001693ae9d340cbf3c47a5900cc69
 - 验证：`TestV9NotifyViolationPolicyGate`（off/enforce/always 三态 + 节流armed断言）+ v9 全量回归全绿。
 - **部署教训（重要）**：`artex.exe` 必须以**非沙箱**方式启动——沙箱监督器会在 worker spawn python/bash 子进程时硬杀整个进程树（3 次复现：领取意图后 30-45s 静默死亡 exit 1，无 panic 无事件日志）。非沙箱启动后同一意图 47s 正常跑完。
 - 运行态：observe 继续；SHA256 见 SHA256-v22.txt（ff0a097a…（重构建：修正遗漏 -tags embedui，前端已真正内嵌））。
+
+## v23（0.3.15-antihoneypot.23）— v10：§37 借鉴 ARTEX-Pro 三项（2027-01-01 合并发布）
+
+- **§37.3 内置蜜罐规则**（`20042fd`）：新包 `honeypotrules` 内嵌 Pro 152 条规则（剔除 `h21 github.com` 后 151 条生效）；host 级判定挂 v9 门（deny 压任务资产白名单、工具源运行时豁免）+ `gateURL` 全 URL 级判定（type 3/5 资源指纹正则）；审计 `v9_egress_honeypot`，熔断开关 `egress_honeypot_rules`。
+- **§37.1 蜜罐状态机 + 事务化止损**（`e395884`）：新表 `task_target_honeypots` 四态 suspected→avoided→isolated→resolved（按端点唯一）；首信号建行/后续只追加佐证；跨 intent 权重和 ≥3 自动升级；单事务止损（advisory xact lock + FOR UPDATE + 规则 INSERT + 状态翻转 + v8-H `honeypot_disposal` 审计同事务，失败整笔回滚）；detector 评分接线。
+- **§37.2 离线核验子意图**（`dc442ab`）：worker 只报 suspected（4 类固定信号）；planner 三态裁决 confirmed/false_positive/inconclusive；一次性派发在 db 层强制（`DispatchTaskTargetHoneypotVerification` 三重校验 + `verification_intent_id` 非空拒派）；核验子意图严格离线（替换纪律文本 + 剔除 `insert_assets`）。
+- **UI 蜜罐线索 Tab**（`163bdcb`）：任务详情新增「蜜罐线索」——四态列表 + 信号/置信度/时间线展开 + suspected 隔离（事务化止损）/ isolated 解除（只禁自身规则不复活 intent）。
+- **§36 阶段 5 切 enforce**（设置变更）：`egress_allow_mode` observe→enforce（2027-01-01 14:32），启动日志 `mode=enforce tool_hosts=4 asset_hosts=111`。
+- 测试：`go test ./honeypotrules/ ./egressallow/` ok；db TTH 6 项全过；server 18 项全过（详见规划 §38.4）。
+
+## v24（0.3.15-antihoneypot.24 合并构建）— v11：§38 enforce 观察期运营面 + 工程债
+
+- **§38.1 出站违规总览页 + 一键加白**（`ec0afe9`）：`GET /api/egress/violations` 扩展聚合三类命中（gate/honeypot/dns_tunnel）并标 `in_allowlist`；新增 `POST /api/egress/allowlist {host}`（归一化 + 幂等 + 热重建）；UI 系统菜单「出站违规」`/system/egress`（统计卡 + 过滤 + 加白确认，蜜罐命中行额外警示）。
+- **§38.2 蜜罐线索运营面**（`10b1fd0`）：`GET /api/honeypot-risks?status=` 全局跨任务列表；`POST /api/tasks/{id}/target-honeypots` 人工登记（source=operator、signal=operator_review 服务端强制、端点唯一合并）；UI `/system/honeypot` 总览 + 任务详情「登记线索」弹窗。
+- **§38.3 jti 撤销持久化**（`f204ae2`）：新表 `auth_sessions`（登录登记 / 改密按 subject 批量撤销 / 启动 `hydrateAuthSessions` 载回未过期撤销集）；`TestAuthSessionRevocationPersistsPG` 通过，关闭 v8-G「重启后旧 token 复活」边界。
+- **测试修复**：`TestV9DoHDenyTaskScoped` 的 off 断言依赖 DB 设置，enforce 切换后暴露测试隔离缺陷——改为写 DB 设置 off + `rebuildEgressAllow()`（cleanup 还原）。
+- **构建说明**：本合并构建未注入版本号（`GET /api/health` 报 `dev`），下次正式发布补 `-ldflags "-X main.version=..."`；当前工作二进制 `artex.exe` SHA256 = `41799b55ddf2347d61049aae3095ff0a18afbb140ff3fa6c0da13efa910c2b08`（见 SHA256-v24.txt）。旧版备份：`artex.exe.bak-v21/v22/v23`。
