@@ -6,7 +6,7 @@
 
 import * as React from "react";
 
-import { ChevronRightIcon, ShieldAlertIcon, ShieldCheckIcon, ShieldXIcon } from "lucide-react";
+import { ChevronRightIcon, PlusIcon, ShieldAlertIcon, ShieldCheckIcon, ShieldXIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
@@ -21,9 +21,20 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Card, CardContent } from "@/components/ui/card";
 import { api } from "@/lib/api";
-import type { TargetHoneypot, TargetHoneypotStatus } from "@/lib/types";
+import type { Asset, TargetHoneypot, TargetHoneypotStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const STATUS_META: Record<
@@ -213,9 +224,169 @@ function Row({
   );
 }
 
+// AddLeadDialog 人工登记一条蜜罐线索（operator / operator_review 固定标签；
+// 端点按 (asset, scheme, port) 唯一，重复登记合并为佐证、不覆盖已处置状态）。
+function AddLeadDialog({
+  taskId,
+  open,
+  onOpenChange,
+  onCreated,
+}: {
+  taskId: string;
+  open: boolean;
+  onOpenChange: (o: boolean) => void;
+  onCreated: () => void;
+}) {
+  const [assets, setAssets] = React.useState<Asset[]>([]);
+  const [loading, setLoading] = React.useState(false);
+  const [assetId, setAssetId] = React.useState("");
+  const [scheme, setScheme] = React.useState("http");
+  const [port, setPort] = React.useState("");
+  const [confidence, setConfidence] = React.useState("medium");
+  const [busy, setBusy] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!open) return;
+    let active = true;
+    setLoading(true);
+    api
+      .taskAssets(taskId, "", 200, 0)
+      .then((r) => {
+        if (active) setAssets(r.assets);
+      })
+      .catch(() => {
+        // Keep the dialog usable; the empty state tells the user there are no assets.
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, taskId]);
+
+  const onPickAsset = (id: string) => {
+    setAssetId(id);
+    const a = assets.find((x) => String(x.id) === id);
+    if (a?.port) setPort(String(a.port));
+  };
+
+  const submit = async () => {
+    const id = Number(assetId);
+    const p = Number(port);
+    if (!id) {
+      toast.error("请选择任务资产");
+      return;
+    }
+    if (!Number.isInteger(p) || p < 1 || p > 65535) {
+      toast.error("端口需为 1-65535 的整数");
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await api.createTargetHoneypot(taskId, {
+        asset_id: id,
+        target_scheme: scheme,
+        target_port: p,
+        confidence,
+      });
+      toast.success(
+        `线索已登记（${res.risk.status}）${res.changed ? "" : " · 该端点已存在，已合并为佐证"}`,
+      );
+      setAssetId("");
+      setPort("");
+      onOpenChange(false);
+      onCreated();
+    } catch (e) {
+      toast.error("登记失败：" + (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>手动登记蜜罐线索</DialogTitle>
+          <DialogDescription>
+            以人工观测（operator / operator_review）记入该任务的目标蜜罐风险。只接受固定标签与精确端点；同一端点重复登记会合并为佐证，不会覆盖已处置行。
+          </DialogDescription>
+        </DialogHeader>
+        <div className="grid gap-3">
+          <div className="grid gap-1.5">
+            <Label>任务资产</Label>
+            <Select value={assetId} onValueChange={onPickAsset}>
+              <SelectTrigger>
+                <SelectValue
+                  placeholder={loading ? "加载中…" : assets.length ? "选择端点所属资产" : "该任务暂无可选资产"}
+                />
+              </SelectTrigger>
+              <SelectContent>
+                {assets.map((a) => (
+                  <SelectItem key={a.id} value={String(a.id)}>
+                    {a.url || a.domain || a.ip || `资产 #${a.id}`}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div className="grid gap-1.5">
+              <Label>协议</Label>
+              <Select value={scheme} onValueChange={setScheme}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="http">http</SelectItem>
+                  <SelectItem value="https">https</SelectItem>
+                  <SelectItem value="tcp">tcp</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="grid gap-1.5">
+              <Label htmlFor="hp-port">端口</Label>
+              <Input
+                id="hp-port"
+                inputMode="numeric"
+                value={port}
+                onChange={(e) => setPort(e.target.value)}
+                placeholder="如 8080"
+              />
+            </div>
+          </div>
+          <div className="grid gap-1.5">
+            <Label>置信度</Label>
+            <Select value={confidence} onValueChange={setConfidence}>
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="low">low</SelectItem>
+                <SelectItem value="medium">medium</SelectItem>
+                <SelectItem value="high">high</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
+            取消
+          </Button>
+          <Button onClick={() => void submit()} disabled={busy || loading}>
+            登记
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function HoneypotTab({ taskId }: { taskId: string }) {
   const [risks, setRisks] = React.useState<TargetHoneypot[]>([]);
   const [loaded, setLoaded] = React.useState(false);
+  const [addOpen, setAddOpen] = React.useState(false);
 
   const load = React.useCallback(() => {
     api
@@ -255,6 +426,10 @@ export function HoneypotTab({ taskId }: { taskId: string }) {
           <span className="hidden shrink-0 sm:inline">
             按端点唯一；跨观测权重和 ≥3 才进入处置，人工隔离走事务化止损
           </span>
+          <Button size="sm" variant="outline" className="shrink-0" onClick={() => setAddOpen(true)}>
+            <PlusIcon className="size-3.5" />
+            登记线索
+          </Button>
         </div>
         {risks.map((r) => (
           <Row key={r.id} r={r} taskId={taskId} onChanged={load} />
@@ -265,6 +440,7 @@ export function HoneypotTab({ taskId }: { taskId: string }) {
           </p>
         )}
       </CardContent>
+      <AddLeadDialog taskId={taskId} open={addOpen} onOpenChange={setAddOpen} onCreated={load} />
     </Card>
   );
 }

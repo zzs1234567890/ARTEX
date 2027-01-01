@@ -754,6 +754,30 @@ func (d *DB) ListTaskTargetHoneypots(taskID int64) ([]*TaskTargetHoneypot, error
 	return out, rows.Err()
 }
 
+// ListAllTaskTargetHoneypots 返回全部任务的蜜罐风险（跨任务运营总览，§38）。
+// status 为空 = 全部；limit 上限 500；按最近更新时间倒序。
+func (d *DB) ListAllTaskTargetHoneypots(status string, limit int) ([]*TaskTargetHoneypot, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 500
+	}
+	rows, err := d.Query(`SELECT `+tthCols+` FROM task_target_honeypots
+		WHERE ($1 = '' OR status = $1)
+		ORDER BY updated_at DESC, id DESC LIMIT $2`, status, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*TaskTargetHoneypot
+	for rows.Next() {
+		r, err := scanTTH(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // TaskTargetHoneypotByID 取单条（task 隔离）。
 func (d *DB) TaskTargetHoneypotByID(taskID, riskID int64) (*TaskTargetHoneypot, error) {
 	r, err := scanTTH(d.QueryRow(`SELECT `+tthCols+` FROM task_target_honeypots

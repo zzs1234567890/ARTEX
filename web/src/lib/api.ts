@@ -1255,6 +1255,21 @@ export const api = {
     post(`/tasks/${taskId}/target-honeypots/${riskId}/isolate`, basis ? { basis } : undefined),
   resolveTargetHoneypot: (taskId: string | number, riskId: number) =>
     post(`/tasks/${taskId}/target-honeypots/${riskId}/resolve`),
+  // ---- §38 全局蜜罐线索总览 + 任务内人工登记 ----
+  honeypotRisks: (status = "") =>
+    get<{ risks: TargetHoneypot[] }>(
+      `/honeypot-risks${status ? `?status=${encodeURIComponent(status)}` : ""}`,
+    ).then((r) => arr(r.risks)),
+  createTargetHoneypot: (
+    taskId: string | number,
+    input: { asset_id: number; target_scheme: string; target_port: number; confidence: string },
+  ) =>
+    post<{
+      risk: TargetHoneypot;
+      endpoint_corroborated: boolean;
+      asset_cluster_corroborated: boolean;
+      changed: boolean;
+    }>(`/tasks/${taskId}/target-honeypots`, input),
 
   // ---- 出站违规（v9 出站闸口 / 蜜罐特征规则 / DNS 隧道签名）----
   egressViolations: () =>
