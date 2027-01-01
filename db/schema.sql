@@ -1449,3 +1449,18 @@ ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS verification_at TIMES
 ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
 ALTER TABLE task_target_honeypots ADD COLUMN IF NOT EXISTS review_verdict TEXT
     CHECK (review_verdict IS NULL OR review_verdict IN ('confirmed','false_positive','inconclusive'));
+
+-- §38.2（v11）：JWT 会话登记 + 持久化撤销。
+-- 解决 v8-G 的已知边界：撤销集只在内存，服务重启后改密前签发的旧 token 会
+-- 复活。登录时登记 (jti, subject, expires_at)；改密撤销按 subject 批量标记；
+-- 启动时把未过期的 revoked jti 载回内存（热路径仍只查内存，零 DB 开销）。
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    jti        TEXT PRIMARY KEY,
+    subject    TEXT NOT NULL,
+    issued_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked    BOOLEAN NOT NULL DEFAULT FALSE,
+    revoked_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_subject_live
+    ON auth_sessions(subject) WHERE NOT revoked;

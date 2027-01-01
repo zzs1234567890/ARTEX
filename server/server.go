@@ -171,6 +171,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		loginLimiter: newLoginLimiter(),
 		taskAgents:   map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
 	s.initSideQuestions()
+	// §38.2：把持久化的 JWT 撤销集载回内存（重启后旧 token 不再复活）。
+	s.hydrateAuthSessions()
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
 	s.applyRetryPolicy()

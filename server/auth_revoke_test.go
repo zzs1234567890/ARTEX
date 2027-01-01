@@ -1,11 +1,14 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -102,5 +105,51 @@ func TestLegacyTokenWithoutJTIRejected(t *testing.T) {
 	}
 	if _, err := s.authenticate(authReq(legacy, "/api/tools")); err == nil {
 		t.Fatal("legacy token without jti accepted — session cannot be revoked")
+	}
+}
+
+// TestAuthSessionRevocationPersistsPG pins §38.2: a revocation must survive a
+// process restart — a fresh Server (empty in-memory maps) hydrating from the
+// DB still rejects the revoked jti, and a post-restart revokeUser() revokes a
+// session that was only known in the DB (minted before the restart).
+func TestAuthSessionRevocationPersistsPG(t *testing.T) {
+	dsn := os.Getenv("ARTEX_PG_DSN")
+	if dsn == "" {
+		t.Skip("no ARTEX_PG_DSN")
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		t.Skipf("no PG: %v", err)
+	}
+	jtiA, jtiB := fmt.Sprintf("test-revoke-persist-a-%d", time.Now().UnixNano()),
+		fmt.Sprintf("test-revoke-persist-b-%d", time.Now().UnixNano())
+	t.Cleanup(func() {
+		_, _ = pg.Exec(`DELETE FROM auth_sessions WHERE jti IN ($1,$2)`, jtiA, jtiB)
+	})
+
+	// Process 1: session A issued and revoked (password change) before restart.
+	s1 := &Server{jwtKey: testJWTKey, m: &Manager{pg: pg}}
+	s1.trackJWT(jtiA, artexUser)
+	if n := s1.revokeUser(artexUser); n < 1 {
+		t.Fatalf("revoked %d, want >=1", n)
+	}
+
+	// Process 2 (fresh memory): hydrated set must still reject A.
+	s2 := &Server{jwtKey: testJWTKey, m: &Manager{pg: pg}}
+	s2.hydrateAuthSessions()
+	if !s2.isRevoked(jtiA) {
+		t.Fatal("revoked jti not restored after restart")
+	}
+
+	// Session B minted before a restart, then revoked after the restart: the
+	// fresh process has no in-memory jtiOwners for it, but auth_sessions does.
+	s2.trackJWT(jtiB, artexUser)
+	s3 := &Server{jwtKey: testJWTKey, m: &Manager{pg: pg}}
+	s3.hydrateAuthSessions()
+	if n := s3.revokeUser(artexUser); n < 1 {
+		t.Fatalf("post-restart revoke hit %d sessions, want >=1 (DB-known session)", n)
+	}
+	if !s3.isRevoked(jtiB) {
+		t.Fatal("session minted before restart survived a post-restart revocation")
 	}
 }
