@@ -522,6 +522,37 @@ export interface FindingsPage {
   page_size: number;
 }
 
+// ---- 目标蜜罐风险（§37.1）----
+// 任务级目标蜜罐风险状态机：suspected → avoided → isolated → resolved，
+// 按端点唯一（task_id + asset_id + port + scheme）。
+export type TargetHoneypotStatus = "suspected" | "avoided" | "isolated" | "resolved";
+export type TargetHoneypotReviewVerdict = "confirmed" | "false_positive" | "inconclusive";
+
+export interface TargetHoneypot {
+  id: number;
+  task_id: number;
+  asset_id: number;
+  intent_id?: number;
+  target_port: number;
+  target_scheme: string;
+  application_protocol?: string;
+  source: string; // 信号来源：detector / worker
+  signal: string;
+  confidence: string;
+  status: TargetHoneypotStatus;
+  verification_basis?: string;
+  block_rule_id?: number;
+  verification_intent_id?: number;
+  verification_at?: string;
+  reviewed_at?: string;
+  review_verdict?: string;
+  created_at: string;
+  updated_at: string;
+  avoided_at?: string;
+  isolated_at?: string;
+  resolved_at?: string;
+}
+
 export interface FindingGroup {
   task_id: string | number | null;
   task_name?: string; // 可选任务名称;空/缺省=未命名

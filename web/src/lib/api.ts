@@ -77,6 +77,7 @@ import type {
   SkillCall,
   SkillItem,
   SSProject,
+  TargetHoneypot,
   SSTask,
   Stats,
   Task,
@@ -1245,6 +1246,14 @@ export const api = {
       items: arr(r.items),
       total: r.total ?? r.items?.length ?? 0,
     })),
+
+  // ---- §37.1 目标蜜罐风险（任务级）----
+  targetHoneypots: (taskId: string | number) =>
+    get<{ risks: TargetHoneypot[] }>(`/tasks/${taskId}/target-honeypots`).then((r) => r.risks ?? []),
+  isolateTargetHoneypot: (taskId: string | number, riskId: number, basis?: string) =>
+    post(`/tasks/${taskId}/target-honeypots/${riskId}/isolate`, basis ? { basis } : undefined),
+  resolveTargetHoneypot: (taskId: string | number, riskId: number) =>
+    post(`/tasks/${taskId}/target-honeypots/${riskId}/resolve`),
 
   // ---- intercept tool-config (全局工具拦截范围) ----
   interceptGetToolConfig: async (): Promise<{ enabled_tools: string[] }> => {
