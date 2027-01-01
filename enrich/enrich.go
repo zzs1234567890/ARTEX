@@ -46,6 +46,7 @@ type job struct {
 // Engine owns the resolver, the proxy-routed HTTP client, and the worker pool.
 type Engine struct {
 	as     *db.AssetStore
+	pg     *db.DB // §37.1 detector 信号登记用；nil 时跳过（测试/降级路径）
 	resolv *dnsx.DNSX
 	client *http.Client // strict: fail-closed TLS verification (see buildClient)
 	// clientLenient: InsecureSkipVerify fallback used ONLY after the strict
@@ -76,7 +77,7 @@ const (
 // "" = not recording → system roots only. sigPath is the honeypot signature
 // library ("" disables honeypot scoring). Returns a usable engine even if the
 // resolver fails to init (DNS becomes a no-op).
-func New(as *db.AssetStore, proxy func() string, caFile func() string, sigPath string, workers int) *Engine {
+func New(pg *db.DB, as *db.AssetStore, proxy func() string, caFile func() string, sigPath string, workers int) *Engine {
 	if workers <= 0 {
 		workers = 4
 	}
@@ -95,6 +96,7 @@ func New(as *db.AssetStore, proxy func() string, caFile func() string, sigPath s
 		detect = honeydetect.New(sigPath)
 	}
 	e := &Engine{
+		pg:            pg,
 		as:            as,
 		resolv:        resolv,
 		client:        buildClient(proxy, caFile, false),
@@ -392,6 +394,8 @@ func (e *Engine) scoreHoneypot(id int64, status int, headers http.Header, title 
 		return
 	}
 	log.Printf("[enrich] honeypot 疑似命中 asset=%d score=%.1f sigs=%d", id, score, len(matches))
+	// §37.1：命中登记为 detector 信号，进入任务蜜罐状态机（suspected 起评）。
+	e.recordHoneypotSignal(id, score)
 }
 
 // honeypotPatch builds the extra JSONB patch for a detected honeypot surface,
@@ -404,6 +408,81 @@ func honeypotPatch(score float64, matches []honeydetect.Match) map[string]any {
 		"honeypot_score":    score,
 		"honeypot_evidence": matches,
 		"honeypot_at":       time.Now().Format(time.RFC3339),
+	}
+}
+
+// recordHoneypotSignal §37.1：把静态检测命中登记为任务蜜罐状态机的 detector
+// 信号（signal=deception_fingerprint）。置信度沿用既有 0-1 刻度语义：
+// ≥HoneypotBlockScore(0.75)→high（处置级强度）、≥HoneypotMarkScore(0.40)→medium。
+// 端点必须可精确化（有 host + 端口）才登记——状态机的止损规则是 exact_url 级。
+// 尽力而为：失败只记日志，绝不影响富化主流程；detector 信号只登记不处置
+// （自动止损需 detector+worker 跨意图佐证，§37.1 防误杀纪律）。
+func (e *Engine) recordHoneypotSignal(assetID int64, score float64) {
+	if e.pg == nil {
+		return
+	}
+	conf := ""
+	switch {
+	case score >= db.HoneypotBlockScore:
+		conf = "high"
+	case score >= db.HoneypotMarkScore:
+		conf = "medium"
+	default:
+		return
+	}
+	assetURL, domain, ip, assetPort, taskIDs, err := e.pg.AssetSignalContext(assetID)
+	if err != nil {
+		log.Printf("[enrich] honeypot 信号登记失败（取资产上下文）asset=%d: %v", assetID, err)
+		return
+	}
+	if len(taskIDs) == 0 {
+		return // 未挂任务的资产不进任务状态机
+	}
+	u, err := url.Parse(strings.TrimSpace(assetURL))
+	scheme, host := "", ""
+	if err == nil {
+		scheme, host = strings.ToLower(u.Scheme), u.Hostname()
+	}
+	if scheme != "http" && scheme != "https" {
+		scheme = "http" // enrich 探测面是 HTTP/HTTPS
+	}
+	port := 0
+	if p := u.Port(); p != "" {
+		port, _ = strconv.Atoi(p)
+	}
+	if port == 0 {
+		port = assetPort
+	}
+	if port == 0 {
+		if scheme == "https" {
+			port = 443
+		} else {
+			port = 80
+		}
+	}
+	if host == "" {
+		host = strings.TrimSpace(domain)
+	}
+	if host == "" {
+		host = strings.TrimSpace(ip)
+	}
+	if host == "" || port < 1 || port > 65535 {
+		return // 端点不可精确化：不登记（exact_url 止损规则生成不了）
+	}
+	for _, taskID := range taskIDs {
+		dec, err := e.pg.RecordTaskTargetHoneypotSignal(db.TaskTargetHoneypotInput{
+			TaskID: taskID, AssetID: assetID,
+			Port: port, Scheme: scheme,
+			Source: "detector", Signal: "deception_fingerprint", Confidence: conf,
+		})
+		if err != nil {
+			log.Printf("[enrich] honeypot 信号登记失败 asset=%d task=%d: %v", assetID, taskID, err)
+			continue
+		}
+		if dec.Changed {
+			log.Printf("[enrich] 蜜罐信号登记 task=%d asset=%d endpoint=%s://%s:%d conf=%s status=%s",
+				taskID, assetID, scheme, host, port, conf, dec.Risk.Status)
+		}
 	}
 }
 

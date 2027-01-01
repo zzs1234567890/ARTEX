@@ -1395,3 +1395,46 @@ CREATE INDEX IF NOT EXISTS idx_notification_deliveries_batch
     ON notification_deliveries(batch_id) WHERE batch_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_channel
     ON notification_deliveries(channel_id, id DESC);
+
+-- =====================================================================
+-- §37.1 (反蜜罐 v10)：任务级目标蜜罐风险状态机。
+-- 每行 = 一个任务内「资产×服务端点」的蜜罐风险评估，四态：
+--   suspected → avoided → isolated → resolved（resolved 收到新信号复活回 suspected）。
+-- 处置纪律：
+--   - 止损规则（exact_url 块规则）与状态翻转在同一事务内提交，
+--     生成不了精确规则则整笔回滚——不留"看似已止损"的空记录。
+--   - 低置信信号不得改写已处置行（UPSERT 保护）。
+--   - 自动升级需 detector+worker 跨意图独立佐证（权重和 ≥3）。
+--   - 处置审计写入 intercept_pending（v8-H 哈希链覆盖，tool_name='honeypot_disposal'）。
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS task_target_honeypots (
+    id                   BIGSERIAL PRIMARY KEY,
+    task_id              BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    asset_id             BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    -- 登记信号的意图（detector 管道信号可无意图归属 → NULL）。
+    intent_id            BIGINT REFERENCES exploration_nodes(id) ON DELETE SET NULL,
+    target_port          INTEGER NOT NULL CHECK (target_port BETWEEN 1 AND 65535),
+    target_scheme        TEXT NOT NULL CHECK (target_scheme IN ('http','https','tcp')),
+    application_protocol TEXT NOT NULL DEFAULT '',
+    source               TEXT NOT NULL CHECK (source IN ('operator','detector','worker')),
+    signal               TEXT NOT NULL CHECK (signal IN (
+                             'operator_review','deception_fingerprint','interaction_trap',
+                             'malicious_file_delivery','inconsistent_service',
+                             'corroborated_behavior','service_observation')),
+    confidence           TEXT NOT NULL CHECK (confidence IN ('low','medium','high')),
+    status               TEXT NOT NULL DEFAULT 'suspected'
+                         CHECK (status IN ('suspected','avoided','isolated','resolved')),
+    verification_basis   TEXT NOT NULL DEFAULT '',
+    block_rule_id        BIGINT REFERENCES task_intercept_rules(id) ON DELETE SET NULL,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    avoided_at           TIMESTAMPTZ,
+    isolated_at          TIMESTAMPTZ,
+    resolved_at          TIMESTAMPTZ,
+    UNIQUE (task_id, asset_id, target_port, target_scheme)
+);
+CREATE INDEX IF NOT EXISTS idx_tth_task ON task_target_honeypots(task_id);
+CREATE INDEX IF NOT EXISTS idx_tth_status ON task_target_honeypots(task_id, status);
+DROP TRIGGER IF EXISTS trg_tth_upd ON task_target_honeypots;
+CREATE TRIGGER trg_tth_upd BEFORE UPDATE ON task_target_honeypots
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();

@@ -8,7 +8,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
-// TestMain acquires a PostgreSQL advisory lock (7337741002) for the entire
+// TestMain acquires a PostgreSQL advisory lock (7337741005) for the entire
 // db test suite. Packages agent and server hold the same lock, so parallel
 // `go test ./...` runs serialize across packages on the shared dev DB and
 // avoid cross-package cleanup races (e.g. DELETE FROM assets WHERE id > X
@@ -24,9 +24,9 @@ func TestMain(m *testing.M) {
 		os.Exit(m.Run())
 	}
 	defer conn.Close()
-	if _, err := conn.Exec(`SELECT pg_advisory_lock(7337741002)`); err != nil {
+	if _, err := conn.Exec(`SELECT pg_advisory_lock(7337741005)`); err != nil {
 		os.Exit(m.Run())
 	}
-	defer conn.Exec(`SELECT pg_advisory_unlock(7337741002)`) //nolint:errcheck
+	defer conn.Exec(`SELECT pg_advisory_unlock(7337741005)`) //nolint:errcheck
 	os.Exit(m.Run())
 }

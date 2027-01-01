@@ -746,6 +746,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/tasks/{id}/intercept-rules/{rid}", s.taskInterceptUpdateRule)
 	mux.HandleFunc("DELETE /api/tasks/{id}/intercept-rules/{rid}", s.taskInterceptDeleteRule)
 	mux.HandleFunc("POST /api/tasks/{id}/intercept-rules/{rid}/toggle", s.taskInterceptToggleRule)
+	// §37.1 任务级目标蜜罐风险状态机：查询 + 人工隔离/解除。
+	mux.HandleFunc("GET /api/tasks/{id}/target-honeypots", s.taskHoneypotList)
+	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{rid}/isolate", s.taskHoneypotIsolate)
+	mux.HandleFunc("POST /api/tasks/{id}/target-honeypots/{rid}/resolve", s.taskHoneypotResolve)
 	mux.HandleFunc("POST /api/tasks/control/batch", s.controlTasksBatch)
 	mux.HandleFunc("GET /api/task-archives", s.listTaskArchives)
 	mux.HandleFunc("GET /api/task-archives/{id}", s.getTaskArchive)
