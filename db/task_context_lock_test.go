@@ -7,6 +7,27 @@ import (
 	"time"
 )
 
+// purgeLockTestResidue removes residue from earlier runs of the lock tests in
+// this file. The tests clean up after themselves via t.Cleanup, but when a test
+// process is killed hard (DB crash recovery, job-object teardown) the cleanup
+// never runs and rows accumulate. All purged keys/names carry test-only
+// prefixes that real data never uses, so the purge is unconditionally safe.
+// Idempotent: calling it on a clean DB deletes nothing.
+func purgeLockTestResidue(t *testing.T, d *DB) {
+	t.Helper()
+	for _, stmt := range []string{
+		`DELETE FROM agents WHERE key LIKE 'lock_agent_%' OR key LIKE 'write_lock_agent_%'`,
+		`DELETE FROM llm_profiles WHERE name LIKE 'agent-lock-profile-%'
+			OR name LIKE 'agent-write-lock-profile-%'
+			OR name LIKE 'lock-order-%'
+			OR name LIKE 'late-reference-profile-%'`,
+	} {
+		if _, err := d.Exec(stmt); err != nil {
+			t.Fatalf("purge lock-test residue: %v", err)
+		}
+	}
+}
+
 func TestTaskLLMProfileMutationsLockTaskBeforeProfile(t *testing.T) {
 	dsn := testDSN(t)
 	d, err := Open(dsn)
@@ -14,6 +35,7 @@ func TestTaskLLMProfileMutationsLockTaskBeforeProfile(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
 	defer d.Close()
+	purgeLockTestResidue(t, d)
 
 	suffix := time.Now().UnixNano()
 	first, err := d.SaveProfile(&LLMProfile{
@@ -113,6 +135,7 @@ func TestDeleteProfileLocksNonTaskReferencesBeforeProfile(t *testing.T) {
 			t.Skipf("postgres unavailable (%v) - skipping", err)
 		}
 		defer d.Close()
+		purgeLockTestResidue(t, d)
 
 		suffix := time.Now().UnixNano()
 		profileID, err := d.SaveProfile(&LLMProfile{
@@ -170,6 +193,7 @@ func TestDeleteProfileLocksNonTaskReferencesBeforeProfile(t *testing.T) {
 			t.Skipf("postgres unavailable (%v) - skipping", err)
 		}
 		defer d.Close()
+		purgeLockTestResidue(t, d)
 
 		suffix := time.Now().UnixNano()
 		profileID, err := d.SaveProfile(&LLMProfile{
@@ -226,6 +250,7 @@ func TestNonTaskProfileMutationsLockReferenceBeforeProfile(t *testing.T) {
 			t.Skipf("postgres unavailable (%v) - skipping", err)
 		}
 		defer d.Close()
+		purgeLockTestResidue(t, d)
 
 		suffix := time.Now().UnixNano()
 		profileID, err := d.SaveProfile(&LLMProfile{
@@ -274,6 +299,7 @@ func TestNonTaskProfileMutationsLockReferenceBeforeProfile(t *testing.T) {
 			t.Skipf("postgres unavailable (%v) - skipping", err)
 		}
 		defer d.Close()
+		purgeLockTestResidue(t, d)
 
 		suffix := time.Now().UnixNano()
 		profileID, err := d.SaveProfile(&LLMProfile{
@@ -324,6 +350,7 @@ func TestCreateConversationAndDeleteProfileDoNotDeadlock(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
 	defer d.Close()
+	purgeLockTestResidue(t, d)
 
 	suffix := time.Now().UnixNano()
 	profileID, err := d.SaveProfile(&LLMProfile{
@@ -404,6 +431,7 @@ func TestDeleteProfileRetriesReferenceCommittedAfterInitialScan(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
 	defer d.Close()
+	purgeLockTestResidue(t, d)
 
 	suffix := time.Now().UnixNano()
 	profileID, err := d.SaveProfile(&LLMProfile{
