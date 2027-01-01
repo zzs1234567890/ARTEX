@@ -267,6 +267,8 @@ const (
 	settingBraveKey            = "brave_search_api_key"
 	settingTavilyKey           = "tavily_search_api_key"
 	settingWebSearchProxy      = "web_search_proxy"
+	// P3-A 去标识化（§41.15.5）：出站 WebFetch UA 策略。三值语义见 WebFetchUA()。
+	settingAgentWebFetchUA = "agent_webfetch_ua"
 	// Egress deny list (anti-honeypot P0 stage 3). egress_deny_enabled defaults
 	// to false (observe-only until armed); egress_deny_hosts carries the entries
 	// ("host", ".suffix", "CIDR" — see traffic.egressDeny). Violations pause all
@@ -284,7 +286,7 @@ const (
 	// defaultDryRoundBreak 是消耗型熔断的默认阈值（v7 §33.2）：连续 5 个完成
 	// 意图零 finding 才触发——真实侦察也会连续空手，但很少连到 5。
 	defaultDryRoundBreak = 5
-	defaultTarpitMaxReq      = 300
+	defaultTarpitMaxReq  = 300
 	// 任务 token 预算（阶段 3）：单任务累计 input+output（cache 不计）上限。
 	// 未设置 = 默认 100 万；显式设为 0 = 关闭预算。每个 run 开始时读取并重建
 	// budget，所以改完 settings 下一次 run 即生效（无需热更钩子）。
@@ -588,6 +590,32 @@ func (m *Manager) WebSearch() (on bool, backend, braveKey, tavilyKey, proxy stri
 		backend = defaultWebSearchBackend
 	}
 	return m.webSearchOn, backend, m.braveKey, m.tavilyKey, m.webSearchProxy
+}
+
+// WebFetchUA resolves the outbound WebFetch User-Agent policy (P3-A 去标识化).
+// Settings value semantics: "" (unset) = "" → norma's default neutral browser
+// string; "random" → a browser UA picked fresh per call — callers resolve once
+// per session, so a session keeps one UA (per-request rotation reads as client
+// switching in target-side analysis like Trapman's diagnosis.js); "fixed:<UA>"
+// → that literal; any other non-empty value is treated as a literal UA.
+// Read straight from the settings table per call: sessions are built rarely,
+// and this keeps the value hot-editable without a Manager cache.
+func (m *Manager) WebFetchUA() string {
+	v, ok, err := m.pg.GetSetting(settingAgentWebFetchUA)
+	if err != nil || !ok {
+		return ""
+	}
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	if v == "random" {
+		return agent.RandomBrowserUA()
+	}
+	if fixed, found := strings.CutPrefix(v, "fixed:"); found {
+		return strings.TrimSpace(fixed)
+	}
+	return v
 }
 
 // WebSearchOpts returns the config as the agent-package struct the server pushes

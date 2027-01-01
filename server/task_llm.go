@@ -570,7 +570,8 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
 	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	wk.SetWebSearch(s.webSearchFor("worker"))
-	wk.SetConstraintInject(s.constraintInjectWorker) // 操作约束注入 worker(可配置,默认开)
+	wk.SetWebFetchUA(s.m.WebFetchUA)
+	wk.SetConstraintInject(s.constraintInjectWorker)                   // 操作约束注入 worker(可配置,默认开)
 	wk.SetCanaryBlock(func() string { return s.canaryBlockFor(t.ID) }) // v7 外泄哨兵块
 	// §37.2 蜜罐线索闭环：worker 上报线索 → db（RecordTaskTargetHoneypotSignal）。
 	wk.SetTargetHoneypotReporter(func(in db.TaskTargetHoneypotInput) (db.TaskTargetHoneypotSignalDecision, error) {
@@ -607,6 +608,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	})
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	pl.SetWebSearch(s.webSearchFor("planner"))
+	pl.SetWebFetchUA(s.m.WebFetchUA)
 	pl.SetConstraintInject(s.constraintInjectPlanner) // 操作约束注入 planner(可配置,默认开)
 	// cold-digest §7: 冷节点后台压缩。引擎经权威解析器实际驱动的就是这套 per-task planner
 	// (agentsForTask),Compactor 必须接在这里。走任务路由的 planner provider(§4:与 agent
@@ -620,6 +622,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	main.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
 	main.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	main.SetWebSearch(s.webSearchFor("mainagent"))
+	main.SetWebFetchUA(s.m.WebFetchUA)
 	main.SetSteerWork(s.engine.SteerWork) // steer_work：人对运行中 work 实时纠偏
 	bundle := &taskAgentBundle{
 		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,

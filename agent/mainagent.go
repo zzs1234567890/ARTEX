@@ -33,6 +33,7 @@ type MainAgent struct {
 	nonStreamingFn  func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
 	noaEnabledFn    func() bool                            // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn     func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
+	webFetchUAFn    func() string                          // resolver: per-session WebFetch UA (nil = norma default); P3-A
 }
 
 // SetNoaEnabled wires a resolver deciding whether runs use the experimental noa
@@ -49,6 +50,11 @@ func (m *MainAgent) nonStreaming() bool { return m.nonStreamingFn != nil && m.no
 // SetMaxTokens wires a resolver for the per-reply output cap. nil/unset or 0 =
 // send no cap and let the endpoint decide. Read per run, like nonStreaming.
 func (m *MainAgent) SetMaxTokens(fn func() int) { m.maxTokensFn = fn }
+
+// SetWebFetchUA wires a resolver for the outbound WebFetch User-Agent (P3-A 去标识化).
+// Resolved once per Options build: a session keeps one UA; "random" rotates per session,
+// never per request (target-side analysis flags client switching within a session).
+func (m *MainAgent) SetWebFetchUA(fn func() string) { m.webFetchUAFn = fn }
 
 func (m *MainAgent) maxTokens() int {
 	if m.maxTokensFn == nil {
@@ -133,16 +139,17 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
 	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir, mainDir), def)
 	opts := agentcore.Options{
-		Provider:        m.prov,
-		SystemPrompt:    system,
-		DynamicBoundary: boundary,
-		Tools:           tools,
-		DeferredTools:   def.Deferred,
-		UnlockSet:       def.Unlock,
-		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
-		WebFetchProxy:   m.proxyAddr,
-		WebFetchCACert:  m.proxyCACert,
+		Provider:          m.prov,
+		SystemPrompt:      system,
+		DynamicBoundary:   boundary,
+		Tools:             tools,
+		DeferredTools:     def.Deferred,
+		UnlockSet:         def.Unlock,
+		PermissionMode:    permission.ModeBypass,
+		EnableWebFetch:    true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
+		WebFetchProxy:     m.proxyAddr,
+		WebFetchCACert:    m.proxyCACert,
+		WebFetchUserAgent: resolveWebFetchUA(m.webFetchUAFn), // P3-A:空=norma 默认浏览器串
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
 		EnableWebSearch:       m.webSearch.Enabled,

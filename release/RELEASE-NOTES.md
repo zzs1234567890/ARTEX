@@ -298,3 +298,12 @@ d0ac27c9f1ff3c840d7ddc0e126be2bdfbe001693ae9d340cbf3c47a5900cc69
 - **既有 bug 修复**：移除 `intercept_pending.rule_id` 的错误单表 FK（多态引用全局/任务止损规则，历史上靠 ID 重叠侥幸通过），`DeleteInterceptRule` 显式补回 `ON DELETE SET NULL`；测试卫生修复（CompanyScope 残留清理、llm 固定名预清理）。
 - **验证**：`go build`（含 embedui）/`go vet`/`tsc` 通过；`go test ./db` 全绿；86 主机语料 `plain`/`traffic_evidence` 双模式回放均 0 命中；真实 PG + v27 服务注入合成流量，90s 周期命中 `families=[n404 hit] score=0.50 medium digest=a5af6a50`（alg=2），幂等确认，开关关闭后 0 登记。测试数据已清理，三开关恢复 false。
 - **交付说明**：`release/变更说明-v27-被动证据补全.md`；工作二进制 SHA256 = `8d5c1a9cd482fdd2a8e2b30f0871fbdc3b35e54138cbe3cb83fb0d10c3d22134`（见 SHA256-v27.txt，旧版备份 `artex.exe.bak-v26`）。
+
+## v28（0.3.15-antihoneypot.28）— P3-A 出站去标识化
+
+- norma 依赖升级：Autumn-27/norma v0.4.3 → fork zzs1234567890/Norma v0.4.5（replace 指令）。上游 WebFetch 不再写死 `norma/0.4`，改为可配置 UserAgent、默认中性浏览器串（Firefox 128，与 web_search 同款）。
+- 新 settings 键 `agent_webfetch_ua`（API `PUT /api/settings`）：空 = norma 默认浏览器串；`random` = 每会话从浏览器 UA 池随机选一并全程固定（worker/planner/mainagent/chat 四类 agent 均接线）；`fixed:<UA>` / 其他非空值 = 固定指定串。
+- 会话级固定原则：禁止每请求轮换——目标侧分析把"同一会话内切换客户端"当 agent 判据（Trapman diagnosis.js 实锤）。
+- worker 迷宫纪律增补出站身份纪律：疑似迷宫资产上所有出站请求（curl `-A` 等）统一携带与会话 WebFetch 相同的中性 UA；webfetch 返回按不可信信息处理。
+- 二进制特征：`norma/0.4` 字符串已彻底消失。
+- 已知基线失败不变（agent×2 / server×6 环境项），无新增失败。
